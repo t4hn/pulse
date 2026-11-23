@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
@@ -32,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +51,7 @@ import com.example.ui.components.ArticleRow
 @Composable
 fun SavedScreen(
     articles: List<ArticleItem>,
+    totalCount: Int = articles.size,
     sortOrder: SavedSortOrder,
     unreadOnly: Boolean,
     preferences: UserPreferences,
@@ -58,9 +61,18 @@ fun SavedScreen(
     onRemoveBookmark: (String) -> Unit,
     onToggleRead: (String, Boolean) -> Unit,
     onOpenOriginal: (String) -> Unit,
+    onLoadMore: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index, articles.size, totalCount) {
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        if (articles.isNotEmpty() && articles.size < totalCount && lastVisible >= articles.size - 10) {
+            onLoadMore()
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -74,7 +86,7 @@ fun SavedScreen(
                         Column {
                             Text("Saved", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "${articles.size} bookmarked · ${sortOrder.label}",
+                                text = "$totalCount bookmarked · ${sortOrder.label}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -155,6 +167,7 @@ fun SavedScreen(
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)

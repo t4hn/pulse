@@ -85,6 +85,7 @@ fun FeedScreen(
     feedScope: FeedScope,
     sortOrder: FeedSortOrder,
     preferences: UserPreferences,
+    totalCount: Int = articles.size,
     totalUnreadCount: Int,
     isSyncing: Boolean,
     lastSyncSummary: SyncSummary?,
@@ -97,6 +98,7 @@ fun FeedScreen(
     onToggleBookmark: (String) -> Unit,
     onToggleRead: (String, Boolean) -> Unit,
     onAutoMarkScrolledRead: (List<String>) -> Unit,
+    onLoadMore: () -> Unit = {},
     onCreateCustomFeed: (String, List<Long>, List<Long>, Boolean) -> Unit,
     onDeleteCustomFeed: (Long) -> Unit,
     onOpenSearch: () -> Unit,
@@ -133,6 +135,13 @@ fun FeedScreen(
         }
     }
 
+    LaunchedEffect(listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index, articles.size, totalCount) {
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        if (articles.isNotEmpty() && articles.size < totalCount && lastVisible >= articles.size - 10) {
+            onLoadMore()
+        }
+    }
+
     val scopeTitle = when (feedScope) {
         is FeedScope.All -> "PULSE"
         is FeedScope.UnreadOnly -> "Unread"
@@ -159,7 +168,7 @@ fun FeedScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${articles.size} items · $totalUnreadCount unread · ${sortOrder.label}",
+                                text = "$totalCount items · $totalUnreadCount unread · ${sortOrder.label}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,

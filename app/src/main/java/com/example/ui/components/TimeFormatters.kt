@@ -6,7 +6,11 @@ import java.util.Locale
 
 object TimeFormatters {
 
-    fun formatRelativeCompact(timestampMillis: Long, nowMillis: Long = System.currentTimeMillis()): String {
+    const val DATE_UNAVAILABLE = "Date unavailable"
+    const val FULL_DATE_UNAVAILABLE = "Publication date unavailable"
+
+    fun formatRelativeCompact(timestampMillis: Long?, nowMillis: Long = System.currentTimeMillis()): String {
+        if (timestampMillis == null) return DATE_UNAVAILABLE
         val diff = (nowMillis - timestampMillis).coerceAtLeast(0L)
         val minutes = diff / 60_000L
         val hours = diff / 3_600_000L
@@ -20,7 +24,8 @@ object TimeFormatters {
         }
     }
 
-    fun formatFullDateTime(timestampMillis: Long): String {
+    fun formatFullDateTime(timestampMillis: Long?): String {
+        if (timestampMillis == null) return FULL_DATE_UNAVAILABLE
         return SimpleDateFormat("EEE, MMM d yyyy · HH:mm", Locale.getDefault()).format(Date(timestampMillis))
     }
 }

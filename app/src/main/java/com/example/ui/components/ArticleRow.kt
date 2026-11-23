@@ -143,9 +143,15 @@ fun ArticleRow(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val extraSourceCount = (article.sources.size - 1).coerceAtLeast(0)
                     val metaText = buildString {
                         if (showSourcePrefix) {
                             append(article.sourceName)
+                            if (extraSourceCount > 0) {
+                                append(" (+$extraSourceCount)")
+                            }
+                        } else if (extraSourceCount > 0) {
+                            append("Also in +$extraSourceCount")
                         }
                         if (!article.primaryCategoryName.isNullOrBlank()) {
                             if (isNotEmpty()) append(" · ")

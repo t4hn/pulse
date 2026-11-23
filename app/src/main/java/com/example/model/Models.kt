@@ -102,20 +102,29 @@ data class CustomFeedInfo(
     val unreadOnly: Boolean
 )
 
+data class ArticleSourceInfo(
+    val subscriptionId: Long,
+    val title: String,
+    val categoryIds: List<Long>,
+    val primaryCategoryName: String?
+)
+
 data class ArticleItem(
     val id: String,
     val subscriptionId: Long,
     val sourceName: String,
     val primaryCategoryName: String?,
     val categoryIds: List<Long>,
+    val sources: List<ArticleSourceInfo> = emptyList(),
     val title: String,
     val url: String,
     val excerpt: String?,
     val contentHtml: String?,
     val author: String?,
     val thumbnailUrl: String?,
-    val publishedAt: Long,
-    val updatedAt: Long,
+    val publishedAt: Long?,
+    val updatedAt: Long?,
+    val fetchedAt: Long = 0L,
     val isRead: Boolean,
     val isBookmarked: Boolean,
     val bookmarkedAt: Long?,
@@ -140,8 +149,8 @@ data class ParsedArticle(
     val contentHtml: String?,
     val author: String?,
     val thumbnailUrl: String?,
-    val publishedAt: Long,
-    val updatedAt: Long,
+    val publishedAt: Long?,
+    val updatedAt: Long?,
     val engagementScore: Int? = null
 )
 

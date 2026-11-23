@@ -98,20 +98,24 @@ fun PulseApp(
     val feedScope by pulseViewModel.feedScope.collectAsStateWithLifecycle()
     val sortOrder by pulseViewModel.activeSortOrder.collectAsStateWithLifecycle()
     val feedArticles by pulseViewModel.feedArticles.collectAsStateWithLifecycle()
+    val feedTotalCount by pulseViewModel.feedTotalCount.collectAsStateWithLifecycle()
     val totalUnreadCount by pulseViewModel.totalUnreadCount.collectAsStateWithLifecycle()
     val isSyncing by pulseViewModel.isSyncing.collectAsStateWithLifecycle()
     val lastSyncSummary by pulseViewModel.lastSyncSummary.collectAsStateWithLifecycle()
     val statusMessage by pulseViewModel.statusMessage.collectAsStateWithLifecycle()
 
     val savedArticles by pulseViewModel.savedArticles.collectAsStateWithLifecycle()
+    val savedTotalCount by pulseViewModel.savedTotalCount.collectAsStateWithLifecycle()
     val savedSortOrder by pulseViewModel.savedSortOrder.collectAsStateWithLifecycle()
     val savedUnreadOnly by pulseViewModel.savedUnreadOnly.collectAsStateWithLifecycle()
     val historyArticles by pulseViewModel.historyArticles.collectAsStateWithLifecycle()
+    val historyTotalCount by pulseViewModel.historyTotalCount.collectAsStateWithLifecycle()
 
     val searchQuery by pulseViewModel.searchQuery.collectAsStateWithLifecycle()
     val searchReadFilter by pulseViewModel.searchReadFilter.collectAsStateWithLifecycle()
     val searchDateFilter by pulseViewModel.searchDateFilter.collectAsStateWithLifecycle()
     val searchResults by pulseViewModel.searchResults.collectAsStateWithLifecycle()
+    val searchTotalCount by pulseViewModel.searchTotalCount.collectAsStateWithLifecycle()
 
     val discoverState by discoverViewModel.uiState.collectAsStateWithLifecycle()
     val discoverDirectory by discoverViewModel.filteredDirectory.collectAsStateWithLifecycle()
@@ -245,6 +249,7 @@ fun PulseApp(
                             feedScope = feedScope,
                             sortOrder = sortOrder,
                             preferences = preferences,
+                            totalCount = feedTotalCount,
                             totalUnreadCount = totalUnreadCount,
                             isSyncing = isSyncing,
                             lastSyncSummary = lastSyncSummary,
@@ -260,6 +265,7 @@ fun PulseApp(
                             onToggleBookmark = pulseViewModel::toggleBookmark,
                             onToggleRead = pulseViewModel::setArticleRead,
                             onAutoMarkScrolledRead = pulseViewModel::markArticlesRead,
+                            onLoadMore = pulseViewModel::loadMoreFeedArticles,
                             onCreateCustomFeed = pulseViewModel::createCustomFeed,
                             onDeleteCustomFeed = pulseViewModel::deleteCustomFeed,
                             onOpenSearch = { navController.navigate(PulseRoute.Search) },
@@ -299,6 +305,7 @@ fun PulseApp(
                     composable<PulseRoute.Saved> {
                         SavedScreen(
                             articles = savedArticles,
+                            totalCount = savedTotalCount,
                             sortOrder = savedSortOrder,
                             unreadOnly = savedUnreadOnly,
                             preferences = preferences,
@@ -310,13 +317,15 @@ fun PulseApp(
                             },
                             onRemoveBookmark = pulseViewModel::toggleBookmark,
                             onToggleRead = pulseViewModel::setArticleRead,
-                            onOpenOriginal = { url -> openExternalUrl(context, url) }
+                            onOpenOriginal = { url -> openExternalUrl(context, url) },
+                            onLoadMore = pulseViewModel::loadMoreSavedArticles
                         )
                     }
 
                     composable<PulseRoute.History> {
                         HistoryScreen(
                             articles = historyArticles,
+                            totalCount = historyTotalCount,
                             preferences = preferences,
                             onArticleClick = { article ->
                                 pulseViewModel.onArticleOpened(article.id)
@@ -324,7 +333,8 @@ fun PulseApp(
                             },
                             onToggleBookmark = pulseViewModel::toggleBookmark,
                             onToggleRead = pulseViewModel::setArticleRead,
-                            onClearHistory = pulseViewModel::clearHistory
+                            onClearHistory = pulseViewModel::clearHistory,
+                            onLoadMore = pulseViewModel::loadMoreHistoryArticles
                         )
                     }
 
@@ -363,6 +373,7 @@ fun PulseApp(
                             readFilter = searchReadFilter,
                             dateFilter = searchDateFilter,
                             results = searchResults,
+                            totalCount = searchTotalCount,
                             preferences = preferences,
                             onQueryChange = pulseViewModel::setSearchQuery,
                             onReadFilterChange = pulseViewModel::setSearchReadFilter,
@@ -373,6 +384,7 @@ fun PulseApp(
                             },
                             onToggleBookmark = pulseViewModel::toggleBookmark,
                             onToggleRead = pulseViewModel::setArticleRead,
+                            onLoadMore = pulseViewModel::loadMoreSearchResults,
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -396,13 +408,19 @@ fun PulseApp(
 
                     composable<PulseRoute.Subscription> { backStackEntry ->
                         val route = backStackEntry.toRoute<PulseRoute.Subscription>()
+                        LaunchedEffect(route.subscriptionId) {
+                            pulseViewModel.resetSubscriptionPagination()
+                        }
                         val subscription by pulseViewModel.observeSubscription(route.subscriptionId)
                             .collectAsStateWithLifecycle(initialValue = null)
                         val subArticles by pulseViewModel.articlesForSubscription(route.subscriptionId)
                             .collectAsStateWithLifecycle(initialValue = emptyList())
+                        val subArticleTotalCount by pulseViewModel.subscriptionArticleCount(route.subscriptionId)
+                            .collectAsStateWithLifecycle(initialValue = 0)
                         SubscriptionDetailScreen(
                             subscription = subscription,
                             articles = subArticles,
+                            totalArticleCount = subArticleTotalCount,
                             allCategories = categories,
                             preferences = preferences,
                             onBack = { navController.popBackStack() },
@@ -417,7 +435,13 @@ fun PulseApp(
                                 navController.navigate(PulseRoute.Article(article.id))
                             },
                             onToggleBookmark = pulseViewModel::toggleBookmark,
-                            onToggleRead = pulseViewModel::setArticleRead
+                            onToggleRead = pulseViewModel::setArticleRead,
+                            onLoadMore = {
+                                pulseViewModel.loadMoreSubscriptionArticles(
+                                    loadedCount = subArticles.size,
+                                    totalCount = subArticleTotalCount
+                                )
+                            }
                         )
                     }
                 }
@@ -428,7 +452,10 @@ fun PulseApp(
 
 private fun openExternalUrl(context: Context, url: String) {
     runCatching {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val parsed = Uri.parse(url.trim())
+        val scheme = parsed.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return
+        val intent = Intent(Intent.ACTION_VIEW, parsed)
         context.startActivity(intent)
     }
 }

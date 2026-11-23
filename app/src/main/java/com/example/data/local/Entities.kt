@@ -98,34 +98,93 @@ data class CustomFeedEntity(
             entity = SubscriptionEntity::class,
             parentColumns = ["id"],
             childColumns = ["subscriptionId"],
-            onDelete = ForeignKey.CASCADE
+            onDelete = ForeignKey.SET_NULL
         )
     ],
     indices = [
         Index(value = ["subscriptionId"]),
-        Index(value = ["canonicalKey"]),
+        Index(value = ["canonicalKey"], unique = true),
         Index(value = ["publishedAt"]),
+        Index(value = ["fetchedAt"]),
+        Index(value = ["updatedAt"]),
         Index(value = ["isRead"]),
-        Index(value = ["isBookmarked"]),
-        Index(value = ["lastOpenedAt"])
+        Index(value = ["isBookmarked", "bookmarkedAt"]),
+        Index(value = ["lastOpenedAt"]),
+        Index(value = ["engagementScore"])
     ]
 )
 data class ArticleEntity(
     @PrimaryKey val id: String,
     val canonicalKey: String,
-    val subscriptionId: Long,
+    val subscriptionId: Long?,
+    val sourceNameSnapshot: String? = null,
     val title: String,
     val url: String,
     val excerpt: String?,
     val contentHtml: String?,
     val author: String?,
     val thumbnailUrl: String?,
-    val publishedAt: Long,
-    val updatedAt: Long,
+    val publishedAt: Long?,
+    val updatedAt: Long?,
     val fetchedAt: Long,
     val isRead: Boolean = false,
     val isBookmarked: Boolean = false,
     val bookmarkedAt: Long? = null,
     val lastOpenedAt: Long? = null,
     val engagementScore: Int? = null
+)
+
+@Entity(
+    tableName = "article_subscriptions",
+    primaryKeys = ["articleId", "subscriptionId"],
+    foreignKeys = [
+        ForeignKey(
+            entity = ArticleEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["articleId"],
+            onDelete = ForeignKey.CASCADE
+        ),
+        ForeignKey(
+            entity = SubscriptionEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["subscriptionId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["articleId"]),
+        Index(value = ["subscriptionId"]),
+        Index(value = ["discoveredAt"])
+    ]
+)
+data class ArticleSubscriptionEntity(
+    val articleId: String,
+    val subscriptionId: Long,
+    val guidInFeed: String? = null,
+    val urlInFeed: String,
+    val discoveredAt: Long
+)
+
+data class ArticleWithSources(
+    @Embedded val article: ArticleEntity,
+    @Relation(
+        parentColumn = "id",
+        entityColumn = "id",
+        associateBy = Junction(
+            value = ArticleSubscriptionEntity::class,
+            parentColumn = "articleId",
+            entityColumn = "subscriptionId"
+        )
+    )
+    val subscriptions: List<SubscriptionEntity>
+)
+
+data class SubscriptionUnreadCount(
+    val subscriptionId: Long,
+    val unreadCount: Int
+)
+
+data class CategoryUnreadCount(
+    val categoryId: Long,
+    val unreadCount: Int
 )

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.History
@@ -26,6 +27,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,14 +44,24 @@ import com.example.ui.components.ArticleRow
 @Composable
 fun HistoryScreen(
     articles: List<ArticleItem>,
+    totalCount: Int = articles.size,
     preferences: UserPreferences,
     onArticleClick: (ArticleItem) -> Unit,
     onToggleBookmark: (String) -> Unit,
     onToggleRead: (String, Boolean) -> Unit,
     onClearHistory: () -> Unit,
+    onLoadMore: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var confirmClear by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index, articles.size, totalCount) {
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        if (articles.isNotEmpty() && articles.size < totalCount && lastVisible >= articles.size - 10) {
+            onLoadMore()
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -63,7 +75,7 @@ fun HistoryScreen(
                         Column {
                             Text("History", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "${articles.size} opened articles",
+                                text = "$totalCount opened articles",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -111,6 +123,7 @@ fun HistoryScreen(
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)

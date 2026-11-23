@@ -19,6 +19,7 @@ import com.example.model.SyncSummary
 import com.example.model.ThemeMode
 import com.example.model.UserPreferences
 import com.example.worker.FeedSyncWorker
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -27,11 +28,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PulseViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        const val PAGE_SIZE = 60
+    }
 
     private val app = application as PulseApplication
     private val repo = app.repository
@@ -69,84 +76,77 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
-    // Feed items
-    val feedArticles: StateFlow<List<ArticleItem>> = combine(
-        repo.allArticlesFlow,
-        subscriptions,
+    // Paginated unified feed
+    private val _feedLimit = MutableStateFlow(PAGE_SIZE)
+
+    val feedTotalCount: StateFlow<Int> = combine(
         customFeeds,
-        _feedScope,
-        activeSortOrder
-    ) { articles, subs, customList, scope, sortOrder ->
-        val pausedSubIds = subs.filter { it.isPaused }.map { it.id }.toSet()
-
-        val scoped = when (scope) {
-            is FeedScope.All -> articles.filter { it.subscriptionId !in pausedSubIds }
-            is FeedScope.UnreadOnly -> articles.filter { it.subscriptionId !in pausedSubIds && !it.isRead }
-            is FeedScope.Category -> articles.filter {
-                it.subscriptionId !in pausedSubIds && scope.categoryId in it.categoryIds
-            }
-            is FeedScope.Subscription -> articles.filter { it.subscriptionId == scope.subscriptionId }
-            is FeedScope.CustomFeed -> {
-                val cf = customList.find { it.id == scope.customFeedId }
-                if (cf == null) {
-                    articles.filter { it.subscriptionId !in pausedSubIds }
-                } else {
-                    articles.filter { art ->
-                        if (art.subscriptionId in pausedSubIds) return@filter false
-                        val matchesSub = cf.subscriptionIds.isEmpty() || art.subscriptionId in cf.subscriptionIds
-                        val matchesCat = cf.categoryIds.isEmpty() || art.categoryIds.any { it in cf.categoryIds }
-                        val matchesSource = if (cf.subscriptionIds.isNotEmpty() && cf.categoryIds.isNotEmpty()) {
-                            matchesSub || matchesCat
-                        } else {
-                            matchesSub && matchesCat
-                        }
-                        matchesSource && (!cf.unreadOnly || !art.isRead)
-                    }
-                }
-            }
+        _feedScope
+    ) { customList, scope ->
+        val cf = (scope as? FeedScope.CustomFeed)?.let { sc ->
+            customList.find { it.id == sc.customFeedId }
         }
-
-        sortArticles(scoped, sortOrder)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val totalUnreadCount: StateFlow<Int> = combine(
-        repo.allArticlesFlow,
-        subscriptions
-    ) { articles, subs ->
-        val pausedSubIds = subs.filter { it.isPaused }.map { it.id }.toSet()
-        articles.count { !it.isRead && it.subscriptionId !in pausedSubIds }
+        scope to cf
+    }.flatMapLatest { (scope, cf) ->
+        repo.observeFeedCount(scope, cf)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    // Saved items
+    val feedArticles: StateFlow<List<ArticleItem>> = combine(
+        customFeeds,
+        _feedScope,
+        activeSortOrder,
+        _feedLimit
+    ) { customList, scope, sortOrder, limit ->
+        val cf = (scope as? FeedScope.CustomFeed)?.let { sc ->
+            customList.find { it.id == sc.customFeedId }
+        }
+        FeedQueryParams(scope, cf, sortOrder, limit)
+    }.flatMapLatest { params ->
+        repo.observeFeedArticles(
+            scope = params.scope,
+            customFeed = params.customFeed,
+            sortOrder = params.sortOrder,
+            limit = params.limit
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val totalUnreadCount: StateFlow<Int> = repo.totalUnreadCountFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    // Saved items (dedicated SQL query, no 1,500 cap, paginated)
     private val _savedSortOrder = MutableStateFlow(SavedSortOrder.BOOKMARKED_NEWEST)
     val savedSortOrder: StateFlow<SavedSortOrder> = _savedSortOrder.asStateFlow()
 
     private val _savedUnreadOnly = MutableStateFlow(false)
     val savedUnreadOnly: StateFlow<Boolean> = _savedUnreadOnly.asStateFlow()
 
+    private val _savedLimit = MutableStateFlow(PAGE_SIZE)
+
+    val savedTotalCount: StateFlow<Int> = _savedUnreadOnly
+        .flatMapLatest { unreadOnly -> repo.observeSavedCount(unreadOnly) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
     val savedArticles: StateFlow<List<ArticleItem>> = combine(
-        repo.allArticlesFlow,
         _savedSortOrder,
-        _savedUnreadOnly
-    ) { articles, sortOrder, unreadOnly ->
-        val bookmarked = articles.filter { it.isBookmarked && (!unreadOnly || !it.isRead) }
-        when (sortOrder) {
-            SavedSortOrder.BOOKMARKED_NEWEST -> bookmarked.sortedByDescending { it.bookmarkedAt ?: it.publishedAt }
-            SavedSortOrder.PUBLISHED_NEWEST -> bookmarked.sortedByDescending { it.publishedAt }
-            SavedSortOrder.PUBLISHED_OLDEST -> bookmarked.sortedBy { it.publishedAt }
-            SavedSortOrder.TITLE_ASC -> bookmarked.sortedBy { it.title.lowercase() }
-        }
+        _savedUnreadOnly,
+        _savedLimit
+    ) { sortOrder, unreadOnly, limit ->
+        Triple(sortOrder, unreadOnly, limit)
+    }.flatMapLatest { (sortOrder, unreadOnly, limit) ->
+        repo.observeSavedArticles(sortOrder, unreadOnly, limit)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // History items
-    val historyArticles: StateFlow<List<ArticleItem>> = repo.allArticlesFlow
-        .map { articles ->
-            articles.filter { it.lastOpenedAt != null }
-                .sortedByDescending { it.lastOpenedAt ?: 0L }
-        }
+    // History items (dedicated SQL query, no 1,500 cap, paginated)
+    private val _historyLimit = MutableStateFlow(PAGE_SIZE)
+
+    val historyTotalCount: StateFlow<Int> = repo.observeHistoryCount()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    val historyArticles: StateFlow<List<ArticleItem>> = _historyLimit
+        .flatMapLatest { limit -> repo.observeHistoryArticles(limit) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Search
+    // Search (dedicated SQL query across entire archive, paginated)
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -156,35 +156,36 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     private val _searchDateFilter = MutableStateFlow(DateRangeFilter.ANY_TIME)
     val searchDateFilter: StateFlow<DateRangeFilter> = _searchDateFilter.asStateFlow()
 
-    val searchResults: StateFlow<List<ArticleItem>> = combine(
-        repo.allArticlesFlow,
+    private val _searchLimit = MutableStateFlow(PAGE_SIZE)
+
+    val searchTotalCount: StateFlow<Int> = combine(
         _searchQuery,
         _searchReadFilter,
         _searchDateFilter
-    ) { articles, query, readFilter, dateFilter ->
-        val trimmed = query.trim().lowercase()
-        val cutoff = dateFilter.windowMillis?.let { System.currentTimeMillis() - it }
+    ) { query, readFilter, dateFilter ->
+        Triple(query, readFilter, dateFilter)
+    }.flatMapLatest { (query, readFilter, dateFilter) ->
+        repo.observeSearchCount(query, readFilter, dateFilter)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-        articles.filter { article ->
-            val matchesRead = when (readFilter) {
-                ReadFilter.ALL -> true
-                ReadFilter.UNREAD -> !article.isRead
-                ReadFilter.READ -> article.isRead
-            }
-            val matchesDate = cutoff == null || article.publishedAt >= cutoff
-            val matchesQuery = if (trimmed.isBlank()) {
-                false
-            } else {
-                article.title.lowercase().contains(trimmed) ||
-                    (article.excerpt?.lowercase()?.contains(trimmed) == true) ||
-                    article.sourceName.lowercase().contains(trimmed) ||
-                    (article.primaryCategoryName?.lowercase()?.contains(trimmed) == true) ||
-                    (article.author?.lowercase()?.contains(trimmed) == true) ||
-                    (article.contentHtml?.lowercase()?.contains(trimmed) == true)
-            }
-            matchesRead && matchesDate && matchesQuery
-        }.sortedByDescending { it.publishedAt }
+    val searchResults: StateFlow<List<ArticleItem>> = combine(
+        _searchQuery,
+        _searchReadFilter,
+        _searchDateFilter,
+        _searchLimit
+    ) { query, readFilter, dateFilter, limit ->
+        SearchQueryParams(query, readFilter, dateFilter, limit)
+    }.flatMapLatest { params ->
+        repo.observeSearchArticles(
+            queryText = params.query,
+            readFilter = params.readFilter,
+            dateFilter = params.dateFilter,
+            limit = params.limit
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // Subscription detail pagination
+    private val _subscriptionArticleLimit = MutableStateFlow(PAGE_SIZE)
 
     init {
         viewModelScope.launch {
@@ -204,35 +205,69 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun sortArticles(articles: List<ArticleItem>, sortOrder: FeedSortOrder): List<ArticleItem> {
-        return when (sortOrder) {
-            FeedSortOrder.NEWEST_FIRST -> articles.sortedByDescending { it.publishedAt }
-            FeedSortOrder.OLDEST_FIRST -> articles.sortedBy { it.publishedAt }
-            FeedSortOrder.RECENTLY_UPDATED -> articles.sortedByDescending { maxOf(it.updatedAt, it.publishedAt) }
-            FeedSortOrder.POPULAR -> articles.sortedWith(
-                compareByDescending<ArticleItem> { it.engagementScore ?: -1 }
-                    .thenByDescending { it.publishedAt }
-            )
-        }
-    }
-
     fun observeArticle(articleId: String): Flow<ArticleItem?> = repo.observeArticle(articleId)
 
     fun observeSubscription(subscriptionId: Long): Flow<SubscriptionInfo?> =
         repo.observeSubscription(subscriptionId)
 
     fun articlesForSubscription(subscriptionId: Long): Flow<List<ArticleItem>> =
-        repo.allArticlesFlow.map { list ->
-            list.filter { it.subscriptionId == subscriptionId }
-                .sortedByDescending { it.publishedAt }
+        _subscriptionArticleLimit.flatMapLatest { limit ->
+            repo.observeArticlesForSubscription(subscriptionId, limit)
         }
+
+    fun subscriptionArticleCount(subscriptionId: Long): Flow<Int> =
+        repo.observeSubscriptionArticleCount(subscriptionId)
+
+    fun loadMoreFeedArticles() {
+        val loaded = feedArticles.value.size
+        val total = feedTotalCount.value
+        if (loaded >= _feedLimit.value && loaded < total) {
+            _feedLimit.value += PAGE_SIZE
+        }
+    }
+
+    fun loadMoreSavedArticles() {
+        val loaded = savedArticles.value.size
+        val total = savedTotalCount.value
+        if (loaded >= _savedLimit.value && loaded < total) {
+            _savedLimit.value += PAGE_SIZE
+        }
+    }
+
+    fun loadMoreHistoryArticles() {
+        val loaded = historyArticles.value.size
+        val total = historyTotalCount.value
+        if (loaded >= _historyLimit.value && loaded < total) {
+            _historyLimit.value += PAGE_SIZE
+        }
+    }
+
+    fun loadMoreSearchResults() {
+        val loaded = searchResults.value.size
+        val total = searchTotalCount.value
+        if (loaded >= _searchLimit.value && loaded < total) {
+            _searchLimit.value += PAGE_SIZE
+        }
+    }
+
+    fun resetSubscriptionPagination() {
+        _subscriptionArticleLimit.value = PAGE_SIZE
+    }
+
+    fun loadMoreSubscriptionArticles(loadedCount: Int, totalCount: Int) {
+        if (loadedCount >= _subscriptionArticleLimit.value && loadedCount < totalCount) {
+            _subscriptionArticleLimit.value += PAGE_SIZE
+        }
+    }
 
     fun setFeedScope(scope: FeedScope) {
         _feedScope.value = scope
+        _feedLimit.value = PAGE_SIZE
     }
 
     fun setSessionSortOrder(sortOrder: FeedSortOrder) {
         _sessionSortOrder.value = sortOrder
+        _feedLimit.value = PAGE_SIZE
     }
 
     fun refreshAll(silent: Boolean = false) {
@@ -297,9 +332,16 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun markCurrentScopeRead() {
         viewModelScope.launch {
-            val ids = feedArticles.value.filter { !it.isRead }.map { it.id }
-            repo.markArticlesRead(ids)
-            _statusMessage.value = if (ids.isEmpty()) "Already all read" else "Marked ${ids.size} articles as read"
+            val scope = _feedScope.value
+            val cf = (scope as? FeedScope.CustomFeed)?.let { sc ->
+                customFeeds.value.find { it.id == sc.customFeedId }
+            }
+            val markedCount = repo.markScopeRead(scope, cf)
+            _statusMessage.value = if (markedCount == 0) {
+                "Already all read"
+            } else {
+                "Marked $markedCount articles as read"
+            }
         }
     }
 
@@ -318,10 +360,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSavedSortOrder(order: SavedSortOrder) {
         _savedSortOrder.value = order
+        _savedLimit.value = PAGE_SIZE
     }
 
     fun toggleSavedUnreadOnly() {
         _savedUnreadOnly.value = !_savedUnreadOnly.value
+        _savedLimit.value = PAGE_SIZE
     }
 
     fun clearHistory() {
@@ -333,14 +377,17 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
+        _searchLimit.value = PAGE_SIZE
     }
 
     fun setSearchReadFilter(filter: ReadFilter) {
         _searchReadFilter.value = filter
+        _searchLimit.value = PAGE_SIZE
     }
 
     fun setSearchDateFilter(filter: DateRangeFilter) {
         _searchDateFilter.value = filter
+        _searchLimit.value = PAGE_SIZE
     }
 
     // Subscription & Category management
@@ -410,6 +457,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             repo.createCustomFeed(name, categoryIds, subscriptionIds, unreadOnly)
                 .onSuccess { id ->
                     _feedScope.value = FeedScope.CustomFeed(id, name.trim())
+                    _feedLimit.value = PAGE_SIZE
                     _statusMessage.value = "Created custom feed \"$name\""
                 }
                 .onFailure { _statusMessage.value = it.message }
@@ -421,6 +469,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             val current = _feedScope.value
             if (current is FeedScope.CustomFeed && current.customFeedId == customFeedId) {
                 _feedScope.value = FeedScope.All
+                _feedLimit.value = PAGE_SIZE
             }
             repo.deleteCustomFeed(customFeedId)
         }
@@ -444,3 +493,17 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         _statusMessage.value = null
     }
 }
+
+private data class FeedQueryParams(
+    val scope: FeedScope,
+    val customFeed: CustomFeedInfo?,
+    val sortOrder: FeedSortOrder,
+    val limit: Int
+)
+
+private data class SearchQueryParams(
+    val query: String,
+    val readFilter: ReadFilter,
+    val dateFilter: DateRangeFilter,
+    val limit: Int
+)

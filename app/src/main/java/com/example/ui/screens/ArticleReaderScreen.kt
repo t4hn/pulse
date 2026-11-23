@@ -176,7 +176,9 @@ fun ArticleReaderScreen(
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(4.dp))
-                                .clickable { onOpenSubscription(article.subscriptionId) }
+                                .clickable(enabled = article.subscriptionId > 0L) {
+                                    onOpenSubscription(article.subscriptionId)
+                                }
                                 .padding(vertical = 2.dp)
                         )
                         if (!article.primaryCategoryName.isNullOrBlank()) {
@@ -185,6 +187,35 @@ fun ArticleReaderScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+
+                    val otherSources = article.sources.filter { it.subscriptionId != article.subscriptionId }
+                    if (otherSources.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("reader_additional_sources"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "Also in:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            otherSources.forEachIndexed { index, src ->
+                                Text(
+                                    text = if (index < otherSources.lastIndex) "${src.title}," else src.title,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .clickable { onOpenSubscription(src.subscriptionId) }
+                                        .padding(vertical = 2.dp)
+                                )
+                            }
                         }
                     }
 
@@ -200,6 +231,9 @@ fun ArticleReaderScreen(
 
                     val metaLine = buildString {
                         append(formattedDate)
+                        if (article.publishedAt == null && article.fetchedAt > 0L) {
+                            append(" · Retrieved ${TimeFormatters.formatRelativeCompact(article.fetchedAt)}")
+                        }
                         if (!article.author.isNullOrBlank()) {
                             append(" · By ${article.author}")
                         }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Category
@@ -37,6 +38,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,6 +62,7 @@ import com.example.ui.components.TimeFormatters
 fun SubscriptionDetailScreen(
     subscription: SubscriptionInfo?,
     articles: List<ArticleItem>,
+    totalArticleCount: Int = articles.size,
     allCategories: List<CategoryInfo>,
     preferences: UserPreferences,
     onBack: () -> Unit,
@@ -72,11 +75,20 @@ fun SubscriptionDetailScreen(
     onArticleClick: (ArticleItem) -> Unit,
     onToggleBookmark: (String) -> Unit,
     onToggleRead: (String, Boolean) -> Unit,
+    onLoadMore: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showRenameDialog by remember { mutableStateOf(false) }
     var showCategoriesDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index, articles.size, totalArticleCount) {
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        if (articles.isNotEmpty() && articles.size < totalArticleCount && lastVisible >= articles.size - 8) {
+            onLoadMore()
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -131,6 +143,7 @@ fun SubscriptionDetailScreen(
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
@@ -296,7 +309,7 @@ fun SubscriptionDetailScreen(
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Remove ${subscription.displayTitle}?") },
-            text = { Text("This removes the subscription and its cached unbookmarked articles.") },
+            text = { Text("This removes the subscription and unbookmarked articles not shared with other feeds.") },
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false

@@ -1,0 +1,513 @@
+package com.example
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.ArticleEntity
+import com.example.data.local.ArticleSubscriptionEntity
+import com.example.data.local.CategoryEntity
+import com.example.data.local.FeedQueryBuilder
+import com.example.data.local.PulseDao
+import com.example.data.local.PulseDatabase
+import com.example.data.local.SubscriptionEntity
+import com.example.data.local.UserPreferencesRepository
+import com.example.data.network.FeedNetworkClient
+import com.example.data.network.FeedParser
+import com.example.data.repository.PulseRepository
+import com.example.model.DateRangeFilter
+import com.example.model.FeedScope
+import com.example.model.FeedSortOrder
+import com.example.model.ParsedArticle
+import com.example.model.ParsedFeed
+import com.example.model.ReadFilter
+import com.example.model.SavedSortOrder
+import com.example.ui.components.TimeFormatters
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class PulseDatabaseAndSyncTest {
+
+    private lateinit var context: Context
+    private lateinit var db: PulseDatabase
+    private lateinit var dao: PulseDao
+    private lateinit var repo: PulseRepository
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, PulseDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        dao = db.pulseDao()
+        repo = PulseRepository(
+            dao = dao,
+            networkClient = FeedNetworkClient(),
+            prefsRepo = UserPreferencesRepository(context),
+            database = db
+        )
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+    }
+
+    @Test
+    fun `exceeding 1500 articles preserves saved, history, search, unread counts, and pagination`() = runTest {
+        val catId = dao.insertCategory(CategoryEntity(name = "Archive", sortOrder = 0))
+        val subId = dao.insertSubscription(
+            SubscriptionEntity(
+                title = "High Volume Feed",
+                feedUrl = "https://volume.example.org/rss.xml"
+            )
+        )
+        dao.setCategoriesForSubscription(subId, listOf(catId))
+
+        val totalArticles = 1650
+        val baseTime = 1_700_000_000_000L
+
+        // Insert 1650 articles where index 1 is oldest and index 1650 is newest
+        for (i in 1..totalArticles) {
+            val url = "https://volume.example.org/post/$i"
+            val key = FeedParser.sha256(FeedParser.canonicalizeUrl(url))
+            val isOldestBookmark = (i == 1)
+            val isOldestHistory = (i == 2)
+            val hasSearchKeyword = (i == 5)
+            val entity = ArticleEntity(
+                id = key,
+                canonicalKey = key,
+                subscriptionId = subId,
+                sourceNameSnapshot = "High Volume Feed",
+                title = if (hasSearchKeyword) "Ancient Archaeopteryx Discovery #$i" else "Dispatch #$i",
+                url = url,
+                excerpt = "Summary for dispatch $i",
+                contentHtml = "<p>Body $i</p>",
+                author = "Reporter",
+                thumbnailUrl = null,
+                publishedAt = baseTime + i * 60_000L,
+                updatedAt = null,
+                fetchedAt = baseTime + i * 60_000L,
+                isRead = isOldestHistory,
+                isBookmarked = isOldestBookmark,
+                bookmarkedAt = if (isOldestBookmark) baseTime + 10_000L else null,
+                lastOpenedAt = if (isOldestHistory) baseTime + 20_000L else null
+            )
+            dao.insertArticleIgnore(entity)
+            dao.insertArticleSubscriptionIgnore(
+                ArticleSubscriptionEntity(
+                    articleId = key,
+                    subscriptionId = subId,
+                    urlInFeed = url,
+                    discoveredAt = entity.fetchedAt
+                )
+            )
+        }
+
+        // Saved remains accessible beyond 1500 newer articles
+        assertEquals(1, repo.observeSavedCount(unreadOnly = false).first())
+        val saved = repo.observeSavedArticles(SavedSortOrder.BOOKMARKED_NEWEST, unreadOnly = false, limit = 60).first()
+        assertEquals(1, saved.size)
+        assertEquals("Dispatch #1", saved.first().title)
+
+        // History remains accessible beyond 1500 newer articles
+        assertEquals(1, repo.observeHistoryCount().first())
+        val history = repo.observeHistoryArticles(limit = 60).first()
+        assertEquals(1, history.size)
+        assertEquals("Dispatch #2", history.first().title)
+
+        // Search finds older articles ranked past 1500
+        assertEquals(1, repo.observeSearchCount("Archaeopteryx", ReadFilter.ALL, DateRangeFilter.ANY_TIME).first())
+        val searchHits = repo.observeSearchArticles("Archaeopteryx", ReadFilter.ALL, DateRangeFilter.ANY_TIME, limit = 60).first()
+        assertEquals(1, searchHits.size)
+        assertEquals("Ancient Archaeopteryx Discovery #5", searchHits.first().title)
+
+        // Unread count reflects all 1649 unread articles across SQL aggregation
+        assertEquals(1649, repo.totalUnreadCountFlow.first())
+        assertEquals(1650, repo.observeFeedCount(FeedScope.All, null).first())
+
+        // Pagination walks all 1650 items in chunks of 250 without duplicates or gaps
+        val collectedIds = mutableListOf<String>()
+        var offset = 0
+        while (offset < totalArticles) {
+            val pageQuery = FeedQueryBuilder.buildFeedArticlesQuery(
+                scope = FeedScope.All,
+                customFeed = null,
+                sortOrder = FeedSortOrder.NEWEST_FIRST,
+                limit = 250,
+                offset = offset
+            )
+            val page = dao.observeArticlesRaw(pageQuery).first()
+            assertTrue(page.isNotEmpty())
+            collectedIds.addAll(page.map { it.article.id })
+            offset += 250
+        }
+        assertEquals(totalArticles, collectedIds.size)
+        assertEquals(totalArticles, collectedIds.distinct().size)
+    }
+
+    @Test
+    fun `undated articles sort after dated articles using retrieval time secondarily`() = runTest {
+        val subId = dao.insertSubscription(
+            SubscriptionEntity(title = "Mixed Dates", feedUrl = "https://dates.example.org/rss.xml")
+        )
+
+        suspend fun insertItem(slug: String, publishedAt: Long?, fetchedAt: Long) {
+            val url = "https://dates.example.org/$slug"
+            val key = FeedParser.sha256(url)
+            dao.insertArticleIgnore(
+                ArticleEntity(
+                    id = key,
+                    canonicalKey = key,
+                    subscriptionId = subId,
+                    sourceNameSnapshot = "Mixed Dates",
+                    title = slug,
+                    url = url,
+                    excerpt = null,
+                    contentHtml = null,
+                    author = null,
+                    thumbnailUrl = null,
+                    publishedAt = publishedAt,
+                    updatedAt = null,
+                    fetchedAt = fetchedAt
+                )
+            )
+            dao.insertArticleSubscriptionIgnore(
+                ArticleSubscriptionEntity(articleId = key, subscriptionId = subId, urlInFeed = url, discoveredAt = fetchedAt)
+            )
+        }
+
+        insertItem("dated-older", publishedAt = 1_000L, fetchedAt = 10_000L)
+        insertItem("dated-newer", publishedAt = 5_000L, fetchedAt = 10_000L)
+        insertItem("undated-fetched-last", publishedAt = null, fetchedAt = 99_999L)
+        insertItem("undated-fetched-earlier", publishedAt = null, fetchedAt = 50_000L)
+
+        val newestFirst = repo.observeFeedArticles(FeedScope.All, null, FeedSortOrder.NEWEST_FIRST, limit = 20).first()
+        assertEquals(
+            listOf("dated-newer", "dated-older", "undated-fetched-last", "undated-fetched-earlier"),
+            newestFirst.map { it.title }
+        )
+
+        val oldestFirst = repo.observeFeedArticles(FeedScope.All, null, FeedSortOrder.OLDEST_FIRST, limit = 20).first()
+        assertEquals(
+            listOf("dated-older", "dated-newer", "undated-fetched-earlier", "undated-fetched-last"),
+            oldestFirst.map { it.title }
+        )
+
+        assertEquals("Date unavailable", TimeFormatters.formatRelativeCompact(null))
+        assertEquals("Publication date unavailable", TimeFormatters.formatFullDateTime(null))
+    }
+
+    @Test
+    fun `cross-source duplicates unify in feed, preserve all sources, share state, and survive partial unsubscribe`() = runTest {
+        val catWorld = dao.insertCategory(CategoryEntity(name = "World News", sortOrder = 0))
+        val catTech = dao.insertCategory(CategoryEntity(name = "Technology", sortOrder = 1))
+        val catGen = dao.insertCategory(CategoryEntity(name = "General", sortOrder = 2))
+
+        val subAbc = dao.insertSubscription(SubscriptionEntity(title = "ABC News", feedUrl = "https://abc.example.org/rss")).let { id ->
+            dao.setCategoriesForSubscription(id, listOf(catWorld))
+            dao.getSubscriptionById(id)!!
+        }
+        val subTech = dao.insertSubscription(SubscriptionEntity(title = "Tech RSS", feedUrl = "https://tech.example.org/rss")).let { id ->
+            dao.setCategoriesForSubscription(id, listOf(catTech))
+            dao.getSubscriptionById(id)!!
+        }
+        val subGeneral = dao.insertSubscription(SubscriptionEntity(title = "General News", feedUrl = "https://gen.example.org/rss")).let { id ->
+            dao.setCategoriesForSubscription(id, listOf(catGen))
+            dao.getSubscriptionById(id)!!
+        }
+
+        val sharedVariants = listOf(
+            subAbc to "https://www.globalnews.example.com/2026/11/quantum-breakthrough/?utm_source=abc",
+            subTech to "http://globalnews.example.com/2026/11/quantum-breakthrough#comments",
+            subGeneral to "https://globalnews.example.com/2026/11/quantum-breakthrough?fbclid=xyz"
+        )
+
+        sharedVariants.forEachIndexed { idx, (sub, urlVariant) ->
+            val extraUnshared = if (sub.id == subAbc.id) {
+                listOf(
+                    ParsedArticle(
+                        guid = "abc-only",
+                        title = "ABC Exclusive",
+                        url = "https://abc.example.org/local-story",
+                        excerpt = "Local",
+                        contentHtml = null,
+                        author = null,
+                        thumbnailUrl = null,
+                        publishedAt = 2_000L,
+                        updatedAt = null,
+                        engagementScore = null
+                    ),
+                    ParsedArticle(
+                        guid = "abc-saved",
+                        title = "ABC Saved Story",
+                        url = "https://abc.example.org/saved-story",
+                        excerpt = "Saved",
+                        contentHtml = null,
+                        author = null,
+                        thumbnailUrl = null,
+                        publishedAt = 1_500L,
+                        updatedAt = null,
+                        engagementScore = null
+                    )
+                )
+            } else {
+                emptyList()
+            }
+
+            repo.persistParsedFeed(
+                sub = sub,
+                parsed = ParsedFeed(
+                    title = sub.title,
+                    siteUrl = null,
+                    description = null,
+                    feedUrl = sub.feedUrl,
+                    articles = listOf(
+                        ParsedArticle(
+                            guid = "guid-${sub.id}",
+                            title = "Quantum Breakthrough",
+                            url = urlVariant,
+                            excerpt = "Shared summary",
+                            contentHtml = "<p>Shared</p>",
+                            author = "Science Desk",
+                            thumbnailUrl = null,
+                            publishedAt = 3_000L,
+                            updatedAt = null,
+                            engagementScore = null
+                        )
+                    ) + extraUnshared
+                ),
+                fetchedAt = 10_000L + idx
+            )
+        }
+
+        val sharedKey = FeedParser.sha256("https://globalnews.example.com/2026/11/quantum-breakthrough")
+        val savedAbcKey = FeedParser.sha256("https://abc.example.org/saved-story")
+        val abcOnlyKey = FeedParser.sha256("https://abc.example.org/local-story")
+
+        // Only 3 distinct articles in DB (1 shared + 2 ABC exclusives)
+        assertEquals(3, dao.getTotalArticleCountOnce())
+        assertEquals(3, dao.getAssociationsForArticle(sharedKey).size)
+
+        // Unified feed shows the shared article once, with all 3 sources attached
+        val unified = repo.observeFeedArticles(FeedScope.All, null, FeedSortOrder.NEWEST_FIRST, 60).first()
+        assertEquals(3, unified.size)
+        val sharedUnified = unified.first { it.id == sharedKey }
+        assertEquals(3, sharedUnified.sources.size)
+        assertEquals(setOf("ABC News", "Tech RSS", "General News"), sharedUnified.sources.map { it.title }.toSet())
+
+        // Filtering by each subscription or category returns the shared article
+        for (sub in listOf(subAbc, subTech, subGeneral)) {
+            val subFeed = repo.observeFeedArticles(FeedScope.Subscription(sub.id, sub.title), null, FeedSortOrder.NEWEST_FIRST, 60).first()
+            assertTrue(subFeed.any { it.id == sharedKey })
+            assertEquals(sub.title, subFeed.first { it.id == sharedKey }.sourceName)
+        }
+        assertTrue(repo.observeFeedArticles(FeedScope.Category(catTech, "Technology"), null, FeedSortOrder.NEWEST_FIRST, 60).first().any { it.id == sharedKey })
+        assertTrue(repo.observeFeedArticles(FeedScope.Category(catGen, "General"), null, FeedSortOrder.NEWEST_FIRST, 60).first().any { it.id == sharedKey })
+
+        // Bookmark & read state belong to the canonical article
+        repo.toggleBookmark(sharedKey)
+        repo.toggleBookmark(savedAbcKey)
+        repo.setArticleRead(sharedKey, true)
+
+        val techViewShared = repo.observeFeedArticles(FeedScope.Subscription(subTech.id, subTech.title), null, FeedSortOrder.NEWEST_FIRST, 60).first().first { it.id == sharedKey }
+        val genViewShared = repo.observeFeedArticles(FeedScope.Subscription(subGeneral.id, subGeneral.title), null, FeedSortOrder.NEWEST_FIRST, 60).first().first { it.id == sharedKey }
+        assertTrue(techViewShared.isBookmarked && techViewShared.isRead)
+        assertTrue(genViewShared.isBookmarked && genViewShared.isRead)
+
+        // Delete ABC News subscription:
+        // - sharedKey must survive with remaining 2 associations & updated sourceNameSnapshot
+        // - abcOnlyKey (unshared, unbookmarked, unopened) must be deleted
+        // - savedAbcKey (unshared, bookmarked) must survive for Saved Archive
+        repo.deleteSubscription(subAbc.id)
+
+        val survivingShared = dao.getArticleById(sharedKey)
+        assertNotNull(survivingShared)
+        assertEquals(2, dao.getAssociationsForArticle(sharedKey).size)
+        assertTrue(survivingShared!!.subscriptionId == subTech.id || survivingShared.subscriptionId == subGeneral.id)
+        assertNull(dao.getArticleById(abcOnlyKey))
+        val survivingSavedAbc = dao.getArticleById(savedAbcKey)
+        assertNotNull(survivingSavedAbc)
+        assertNull(survivingSavedAbc!!.subscriptionId)
+        val savedItem = repo.observeArticle(savedAbcKey).first()!!
+        assertEquals("ABC News", savedItem.sourceName)
+        assertTrue(savedItem.sources.isEmpty())
+    }
+
+    @Test
+    fun `migration 1 to 2 preserves existing data, merges duplicate canonicalKeys, and populates article_subscriptions`() = runTest {
+        val dbFile = File(context.cacheDir, "pulse_v1_migration_test_${System.nanoTime()}.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val v1Helper = object : SQLiteOpenHelper(context, dbFile.absolutePath, null, 1) {
+            override fun onCreate(sqLite: SQLiteDatabase) {
+                sqLite.execSQL("PRAGMA foreign_keys=ON;")
+                sqLite.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `categories` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `sortOrder` INTEGER NOT NULL,
+                        `isDefault` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                sqLite.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_categories_name` ON `categories` (`name`)")
+
+                sqLite.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `subscriptions` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `customTitle` TEXT,
+                        `feedUrl` TEXT NOT NULL,
+                        `siteUrl` TEXT,
+                        `description` TEXT,
+                        `isPaused` INTEGER NOT NULL,
+                        `lastSyncedAt` INTEGER,
+                        `lastSuccessfulSyncAt` INTEGER,
+                        `lastError` TEXT,
+                        `etag` TEXT,
+                        `lastModified` TEXT,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                sqLite.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_subscriptions_feedUrl` ON `subscriptions` (`feedUrl`)")
+
+                sqLite.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `subscription_category_cross_ref` (
+                        `subscriptionId` INTEGER NOT NULL,
+                        `categoryId` INTEGER NOT NULL,
+                        PRIMARY KEY(`subscriptionId`, `categoryId`),
+                        FOREIGN KEY(`subscriptionId`) REFERENCES `subscriptions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`categoryId`) REFERENCES `categories`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_subscription_category_cross_ref_subscriptionId` ON `subscription_category_cross_ref` (`subscriptionId`)")
+                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_subscription_category_cross_ref_categoryId` ON `subscription_category_cross_ref` (`categoryId`)")
+
+                sqLite.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custom_feeds` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `categoryIdsCsv` TEXT NOT NULL,
+                        `subscriptionIdsCsv` TEXT NOT NULL,
+                        `unreadOnly` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+
+                sqLite.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `articles` (
+                        `id` TEXT NOT NULL,
+                        `canonicalKey` TEXT NOT NULL,
+                        `subscriptionId` INTEGER NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `url` TEXT NOT NULL,
+                        `excerpt` TEXT,
+                        `contentHtml` TEXT,
+                        `author` TEXT,
+                        `thumbnailUrl` TEXT,
+                        `publishedAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER,
+                        `fetchedAt` INTEGER NOT NULL,
+                        `isRead` INTEGER NOT NULL,
+                        `isBookmarked` INTEGER NOT NULL,
+                        `bookmarkedAt` INTEGER,
+                        `lastOpenedAt` INTEGER,
+                        `engagementScore` INTEGER,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`subscriptionId`) REFERENCES `subscriptions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_subscriptionId` ON `articles` (`subscriptionId`)")
+                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_canonicalKey` ON `articles` (`canonicalKey`)")
+                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_publishedAt` ON `articles` (`publishedAt`)")
+                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_isRead` ON `articles` (`isRead`)")
+                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_isBookmarked` ON `articles` (`isBookmarked`)")
+                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_lastOpenedAt` ON `articles` (`lastOpenedAt`)")
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+
+        val writable = v1Helper.writableDatabase
+        writable.execSQL("INSERT INTO subscriptions (id, title, customTitle, feedUrl, isPaused, createdAt) VALUES (1, 'Feed One', NULL, 'https://one.example.org/rss', 0, 100)")
+        writable.execSQL("INSERT INTO subscriptions (id, title, customTitle, feedUrl, isPaused, createdAt) VALUES (2, 'Feed Two', 'Custom Two', 'https://two.example.org/rss', 0, 100)")
+
+        // Two v1 rows sharing canonicalKey (e.g. from concurrent sync), plus 1 unique article
+        writable.execSQL(
+            """
+            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, publishedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt)
+            VALUES ('dup-a', 'canon-shared', 1, 'Shared V1 Story', 'https://example.org/shared', 50000, 60000, 0, 1, 70000, NULL)
+            """.trimIndent()
+        )
+        writable.execSQL(
+            """
+            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, publishedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt)
+            VALUES ('dup-b', 'canon-shared', 2, 'Shared V1 Story', 'https://example.org/shared?utm_source=two', 50000, 61000, 1, 0, NULL, 80000)
+            """.trimIndent()
+        )
+        writable.execSQL(
+            """
+            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, publishedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt)
+            VALUES ('uniq-1', 'canon-uniq', 1, 'Unique V1 Story', 'https://example.org/uniq', 40000, 62000, 0, 0, NULL, NULL)
+            """.trimIndent()
+        )
+        writable.close()
+        v1Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, PulseDatabase::class.java, dbFile.absolutePath)
+            .addMigrations(PulseDatabase.MIGRATION_1_2)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val migratedDao = migratedDb.pulseDao()
+            assertEquals(2, migratedDao.getTotalArticleCountOnce())
+
+            val shared = migratedDao.getArticleByCanonicalKey("canon-shared")
+            assertNotNull(shared)
+            // Merged read, bookmark, and reading history states
+            assertTrue(shared!!.isBookmarked)
+            assertTrue(shared.isRead)
+            assertEquals(70000L, shared.bookmarkedAt)
+            assertEquals(80000L, shared.lastOpenedAt)
+            assertEquals(50000L, shared.publishedAt)
+            assertEquals("Feed One", shared.sourceNameSnapshot)
+
+            val associations = migratedDao.getAssociationsForArticle(shared.id)
+            assertEquals(setOf(1L, 2L), associations.map { it.subscriptionId }.toSet())
+
+            val unique = migratedDao.getArticleByCanonicalKey("canon-uniq")
+            assertNotNull(unique)
+            assertEquals(40000L, unique!!.publishedAt)
+            assertEquals(1, migratedDao.getAssociationsForArticle(unique.id).size)
+        } finally {
+            migratedDb.close()
+            dbFile.delete()
+        }
+    }
+}

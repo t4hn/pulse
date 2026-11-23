@@ -14,7 +14,8 @@ class PulseApplication : Application() {
         PulseRepository(
             dao = database.pulseDao(),
             networkClient = networkClient,
-            prefsRepo = preferencesRepository
+            prefsRepo = preferencesRepository,
+            database = database
         )
     }
 }

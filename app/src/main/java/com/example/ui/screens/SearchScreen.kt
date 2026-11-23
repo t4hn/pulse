@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +53,7 @@ fun SearchScreen(
     readFilter: ReadFilter,
     dateFilter: DateRangeFilter,
     results: List<ArticleItem>,
+    totalCount: Int = results.size,
     preferences: UserPreferences,
     onQueryChange: (String) -> Unit,
     onReadFilterChange: (ReadFilter) -> Unit,
@@ -58,9 +61,18 @@ fun SearchScreen(
     onArticleClick: (ArticleItem) -> Unit,
     onToggleBookmark: (String) -> Unit,
     onToggleRead: (String, Boolean) -> Unit,
+    onLoadMore: () -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index, results.size, totalCount) {
+        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        if (results.isNotEmpty() && results.size < totalCount && lastVisible >= results.size - 10) {
+            onLoadMore()
+        }
+    }
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -171,6 +183,7 @@ fun SearchScreen(
 
             else -> {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
@@ -179,7 +192,7 @@ fun SearchScreen(
                 ) {
                     item {
                         Text(
-                            text = "${results.size} result(s)",
+                            text = "$totalCount result(s)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)

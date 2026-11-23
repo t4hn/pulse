@@ -64,7 +64,19 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all {
+        val preCachedRepo = file("/home/appuser/.m2/repository")
+        if (preCachedRepo.exists()) {
+          it.systemProperty("maven.repo.local", preCachedRepo.absolutePath)
+          it.systemProperty("robolectric.dependency.repo.url", preCachedRepo.toURI().toString())
+          it.systemProperty("robolectric.dependency.repo.id", "local")
+        }
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true

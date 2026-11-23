@@ -4,31 +4,116 @@ import android.util.Xml
 import androidx.core.text.HtmlCompat
 import com.example.model.ParsedArticle
 import com.example.model.ParsedFeed
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.xmlpull.v1.XmlPullParser
 import java.io.StringReader
 import java.net.URI
 import java.security.MessageDigest
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 
 object FeedParser {
 
-    private val dateFormats = listOf(
-        "EEE, dd MMM yyyy HH:mm:ss Z",
-        "EEE, dd MMM yyyy HH:mm:ss zzz",
-        "EEE, d MMM yyyy HH:mm:ss Z",
-        "EEE, d MMM yyyy HH:mm:ss zzz",
-        "dd MMM yyyy HH:mm:ss Z",
-        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
-        "yyyy-MM-dd'T'HH:mm:ssXXX",
-        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+    private val trackingParamExact = setOf(
+        "fbclid",
+        "gclid",
+        "dclid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+        "igshid",
+        "yclid",
+        "mkt_tok",
+        "vero_id",
+        "_hsenc",
+        "_hsmi",
+        "oly_enc_id",
+        "oly_anon_id",
+        "rb_clickid",
+        "s_cid",
+        "ref",
+        "ref_src",
+        "ref_url",
+        "guccounter",
+        "guce_referrer",
+        "guce_referrer_sig"
+    )
+
+    private val isoTimezoneFormats = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        "yyyy-MM-dd HH:mm:ss.SSSZ",
+        "yyyy-MM-dd HH:mm:ssZ"
+    )
+
+    private val isoNoTimezoneFormats = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss.SSS",
         "yyyy-MM-dd'T'HH:mm:ss",
-        "yyyy-MM-dd HH:mm:ss Z",
+        "yyyy-MM-dd HH:mm:ss.SSS",
         "yyyy-MM-dd HH:mm:ss",
         "yyyy-MM-dd"
     )
+
+    private val rfcNumericZoneFormats = listOf(
+        "EEE, dd MMM yyyy HH:mm:ss Z",
+        "EEE, d MMM yyyy HH:mm:ss Z",
+        "EEE, dd MMM yyyy HH:mm Z",
+        "EEE, d MMM yyyy HH:mm Z",
+        "dd MMM yyyy HH:mm:ss Z",
+        "d MMM yyyy HH:mm:ss Z"
+    )
+
+    private val rfcNamedZoneFormats = listOf(
+        "EEE, dd MMM yyyy HH:mm:ss zzz",
+        "EEE, d MMM yyyy HH:mm:ss zzz",
+        "EEE, dd MMM yyyy HH:mm zzz",
+        "EEE, d MMM yyyy HH:mm zzz",
+        "dd MMM yyyy HH:mm:ss zzz",
+        "d MMM yyyy HH:mm:ss zzz"
+    )
+
+    private val rfcNoZoneFormats = listOf(
+        "EEE, dd MMM yyyy HH:mm:ss",
+        "EEE, d MMM yyyy HH:mm:ss",
+        "dd MMM yyyy HH:mm:ss",
+        "d MMM yyyy HH:mm:ss"
+    )
+
+    private val namedZoneOffsets = mapOf(
+        "UTC" to "+0000",
+        "UT" to "+0000",
+        "GMT" to "+0000",
+        "Z" to "+0000",
+        "EST" to "-0500",
+        "EDT" to "-0400",
+        "CST" to "-0600",
+        "CDT" to "-0500",
+        "MST" to "-0700",
+        "MDT" to "-0600",
+        "PST" to "-0800",
+        "PDT" to "-0700",
+        "AEST" to "+1000",
+        "AEDT" to "+1100",
+        "ACST" to "+0930",
+        "ACDT" to "+1030",
+        "AWST" to "+0800",
+        "BST" to "+0100",
+        "CET" to "+0100",
+        "CEST" to "+0200",
+        "EET" to "+0200",
+        "EEST" to "+0300",
+        "JST" to "+0900",
+        "IST" to "+0530"
+    )
+
+    private val fractionalSecondsRegex = Regex("\\.(\\d+)(?=(Z|[+-]\\d{2}:?\\d{2})?$)")
+    private val isoColonOffsetRegex = Regex("([+-]\\d{2}):(\\d{2})$")
+    private val trailingNamedZoneRegex = Regex("\\s+([A-Za-z]{1,5})$")
 
     fun parse(xmlRaw: String, feedUrl: String): ParsedFeed {
         val cleanedXml = xmlRaw
@@ -75,6 +160,7 @@ object FeedParser {
         var itemContentEncoded: String? = null
         var itemAuthor: String? = null
         var itemPubDate: Long? = null
+        var itemUpdatedDate: Long? = null
         var itemThumb: String? = null
         var itemCommentsCount: Int? = null
 
@@ -96,6 +182,7 @@ object FeedParser {
                             itemContentEncoded = null
                             itemAuthor = null
                             itemPubDate = null
+                            itemUpdatedDate = null
                             itemThumb = null
                             itemCommentsCount = null
                         }
@@ -109,12 +196,14 @@ object FeedParser {
                                     itemContentEncoded = readText(parser)
                                 tag == "author" || tag == "creator" ->
                                     if (itemAuthor.isNullOrBlank()) itemAuthor = readText(parser)
-                                tag == "pubdate" || tag == "date" ->
+                                tag == "pubdate" || tag == "date" || tag == "published" ->
                                     itemPubDate = parseDate(readText(parser))
+                                tag == "updated" || tag == "modified" ->
+                                    itemUpdatedDate = parseDate(readText(parser))
                                 tag == "thumbnail" -> {
                                     val url = parser.getAttributeValue(null, "url")
                                     if (!url.isNullOrBlank() && itemThumb == null) {
-                                        itemThumb = resolveUrl(feedUrl, url)
+                                        itemThumb = resolveUrl(feedUrl, url).takeIf { it.isNotBlank() }
                                     }
                                     skipTag(parser)
                                 }
@@ -125,7 +214,7 @@ object FeedParser {
                                     if (!url.isNullOrBlank() && itemThumb == null &&
                                         (medium == null || medium == "image" || type?.startsWith("image/") == true)
                                     ) {
-                                        itemThumb = resolveUrl(feedUrl, url)
+                                        itemThumb = resolveUrl(feedUrl, url).takeIf { it.isNotBlank() }
                                     }
                                     skipTag(parser)
                                 }
@@ -133,7 +222,7 @@ object FeedParser {
                                     val type = parser.getAttributeValue(null, "type") ?: ""
                                     val url = parser.getAttributeValue(null, "url")
                                     if (!url.isNullOrBlank() && type.startsWith("image/") && itemThumb == null) {
-                                        itemThumb = resolveUrl(feedUrl, url)
+                                        itemThumb = resolveUrl(feedUrl, url).takeIf { it.isNotBlank() }
                                     }
                                     skipTag(parser)
                                 }
@@ -166,7 +255,7 @@ object FeedParser {
                                 author = itemAuthor,
                                 thumb = itemThumb,
                                 publishedAt = itemPubDate,
-                                updatedAt = itemPubDate,
+                                updatedAt = itemUpdatedDate ?: itemPubDate,
                                 engagementScore = itemCommentsCount
                             )?.let { articles.add(it) }
                         }
@@ -178,7 +267,7 @@ object FeedParser {
 
         return ParsedFeed(
             title = cleanPlainText(feedTitle).ifBlank { hostFromUrl(feedUrl) },
-            siteUrl = feedSiteUrl?.let { resolveUrl(feedUrl, it) },
+            siteUrl = feedSiteUrl?.let { resolveUrl(feedUrl, it).takeIf { u -> u.isNotBlank() } },
             description = feedDescription?.let { cleanPlainText(it) }?.takeIf { it.isNotBlank() },
             feedUrl = feedUrl,
             articles = articles
@@ -202,6 +291,7 @@ object FeedParser {
         var entryAuthor: String? = null
         var entryPublished: Long? = null
         var entryUpdated: Long? = null
+        var sawPublishedTag = false
         var entryThumb: String? = null
 
         var eventType = parser.eventType
@@ -221,6 +311,7 @@ object FeedParser {
                             entryAuthor = null
                             entryPublished = null
                             entryUpdated = null
+                            sawPublishedTag = false
                             entryThumb = null
                         }
                         inEntry -> {
@@ -229,7 +320,10 @@ object FeedParser {
                                 tag == "id" -> entryId = readText(parser)
                                 tag == "summary" -> entrySummary = readText(parser)
                                 tag == "content" && prefix != "media" -> entryContent = readText(parser)
-                                tag == "published" -> entryPublished = parseDate(readText(parser))
+                                tag == "published" -> {
+                                    sawPublishedTag = true
+                                    entryPublished = parseDate(readText(parser))
+                                }
                                 tag == "updated" -> entryUpdated = parseDate(readText(parser))
                                 tag == "author" -> inAuthor = true
                                 tag == "name" && inAuthor -> if (entryAuthor.isNullOrBlank()) entryAuthor = readText(parser)
@@ -239,10 +333,11 @@ object FeedParser {
                                     val type = parser.getAttributeValue(null, "type")
                                     if (!href.isNullOrBlank()) {
                                         if (rel == "enclosure" && type?.startsWith("image/") == true && entryThumb == null) {
-                                            entryThumb = resolveUrl(feedUrl, href)
+                                            entryThumb = resolveUrl(feedUrl, href).takeIf { it.isNotBlank() }
                                         } else if (rel == null || rel == "alternate" || entryLink.isBlank()) {
                                             if (rel != "self" && rel != "enclosure") {
-                                                entryLink = resolveUrl(feedUrl, href)
+                                                val resolved = resolveUrl(feedUrl, href)
+                                                if (resolved.isNotBlank()) entryLink = resolved
                                             }
                                         }
                                     }
@@ -251,7 +346,7 @@ object FeedParser {
                                 tag == "thumbnail" || (prefix == "media" && tag == "content") -> {
                                     val url = parser.getAttributeValue(null, "url")
                                     if (!url.isNullOrBlank() && entryThumb == null) {
-                                        entryThumb = resolveUrl(feedUrl, url)
+                                        entryThumb = resolveUrl(feedUrl, url).takeIf { it.isNotBlank() }
                                     }
                                     skipTag(parser)
                                 }
@@ -265,7 +360,7 @@ object FeedParser {
                                     val rel = parser.getAttributeValue(null, "rel")
                                     val href = parser.getAttributeValue(null, "href")
                                     if (!href.isNullOrBlank() && (rel == "alternate" || rel == null) && feedSiteUrl == null) {
-                                        feedSiteUrl = resolveUrl(feedUrl, href)
+                                        feedSiteUrl = resolveUrl(feedUrl, href).takeIf { it.isNotBlank() }
                                     }
                                     skipTag(parser)
                                 }
@@ -278,7 +373,9 @@ object FeedParser {
                         "author" -> inAuthor = false
                         "entry" -> {
                             inEntry = false
-                            val pub = entryPublished ?: entryUpdated
+                            // If <published> tag was explicitly provided, trust its parsed result (even if null/malformed);
+                            // only fall back to <updated> when <published> is absent from the Atom entry.
+                            val pub = if (sawPublishedTag) entryPublished else entryUpdated
                             val upd = entryUpdated ?: entryPublished
                             buildParsedArticle(
                                 feedUrl = feedUrl,
@@ -338,20 +435,16 @@ object FeedParser {
             ?.takeIf { it.isNotBlank() && it != cleanedTitle }
             ?.let { if (it.length > 260) it.take(257).trimEnd() + "…" else it }
 
-        val now = System.currentTimeMillis()
-        val pubMillis = publishedAt ?: updatedAt ?: now
-        val updMillis = updatedAt ?: pubMillis
-
         return ParsedArticle(
-            guid = guid?.trim(),
+            guid = guid?.trim()?.takeIf { it.isNotBlank() },
             title = cleanedTitle,
             url = resolvedLink,
             excerpt = excerpt,
             contentHtml = rawBestHtml,
             author = author?.let { cleanPlainText(it) }?.takeIf { it.isNotBlank() },
             thumbnailUrl = resolvedThumb,
-            publishedAt = pubMillis,
-            updatedAt = updMillis,
+            publishedAt = publishedAt,
+            updatedAt = updatedAt,
             engagementScore = engagementScore
         )
     }
@@ -413,25 +506,105 @@ object FeedParser {
         if (html.isNullOrBlank()) return null
         val match = imgRegex.find(html) ?: return null
         val src = match.groupValues.getOrNull(1)?.trim() ?: return null
-        if (src.startsWith("data:") || src.contains("pixel", ignoreCase = true) || src.contains("1x1")) {
+        if (src.startsWith("data:", ignoreCase = true) ||
+            src.contains("pixel", ignoreCase = true) ||
+            src.contains("1x1")
+        ) {
             return null
         }
-        return resolveUrl(baseUrl, src)
+        return resolveUrl(baseUrl, src).takeIf { it.isNotBlank() }
     }
 
+    /**
+     * Strictly parses RSS (RFC 822 / 1123 / 2822) and Atom (RFC 3339 / ISO 8601) timestamps,
+     * preserving timezone offsets. Returns null when missing or malformed—never invents "now".
+     */
     fun parseDate(raw: String?): Long? {
         if (raw.isNullOrBlank()) return null
-        val trimmed = raw.trim()
-        for (pattern in dateFormats) {
+        val trimmed = raw.trim().replace(Regex("\\s+"), " ")
+
+        // 1. Try ISO-8601 / RFC-3339 variants
+        val isoNormalized = normalizeIsoTimestamp(trimmed)
+        if (isoNormalized != null) {
+            val (candidate, hasExplicitZone) = isoNormalized
+            val formats = if (hasExplicitZone) isoTimezoneFormats else isoNoTimezoneFormats
+            parseWithPatterns(candidate, formats, defaultUtc = !hasExplicitZone)?.let { return it }
+        }
+
+        // 2. Try RFC-822 / RFC-1123 / RFC-2822 variants
+        val rfcNormalized = normalizeRfcTimestamp(trimmed)
+        parseWithPatterns(rfcNormalized, rfcNumericZoneFormats, defaultUtc = false)?.let { return it }
+        parseWithPatterns(trimmed, rfcNamedZoneFormats, defaultUtc = false)?.let { return it }
+        parseWithPatterns(trimmed, rfcNoZoneFormats, defaultUtc = true)?.let { return it }
+
+        return null
+    }
+
+    private fun normalizeIsoTimestamp(input: String): Pair<String, Boolean>? {
+        // Quick structural check so non-ISO strings don't go through unnecessary regex normalization
+        if (input.length < 10 || input[4] != '-' || input[7] != '-') return null
+
+        // Normalize fractional seconds to exactly 3 digits (.SSS) so .123456 isn't parsed as 123,456 ms
+        var s = fractionalSecondsRegex.replace(input) { m ->
+            val digits = m.groupValues[1]
+            val millis = digits.take(3).padEnd(3, '0')
+            ".$millis"
+        }
+
+        var hasZone = false
+        if (s.endsWith("Z", ignoreCase = true)) {
+            s = s.dropLast(1) + "+0000"
+            hasZone = true
+        } else if (isoColonOffsetRegex.containsMatchIn(s)) {
+            s = isoColonOffsetRegex.replace(s) { m ->
+                "${m.groupValues[1]}${m.groupValues[2]}"
+            }
+            hasZone = true
+        } else if (Regex("[+-]\\d{4}$").containsMatchIn(s)) {
+            hasZone = true
+        }
+        return s to hasZone
+    }
+
+    private fun normalizeRfcTimestamp(input: String): String {
+        var s = isoColonOffsetRegex.replace(input) { m ->
+            "${m.groupValues[1]}${m.groupValues[2]}"
+        }
+        val zoneMatch = trailingNamedZoneRegex.find(s)
+        if (zoneMatch != null) {
+            val abbr = zoneMatch.groupValues[1].uppercase(Locale.US)
+            val offset = namedZoneOffsets[abbr]
+            if (offset != null) {
+                s = s.substring(0, zoneMatch.range.first) + " $offset"
+            }
+        }
+        return s
+    }
+
+    private fun parseWithPatterns(
+        input: String,
+        patterns: List<String>,
+        defaultUtc: Boolean
+    ): Long? {
+        for (pattern in patterns) {
             try {
                 val sdf = SimpleDateFormat(pattern, Locale.US).apply {
-                    isLenient = true
-                    if (!pattern.contains("Z") && !pattern.contains("X") && !pattern.contains("z")) {
+                    isLenient = false
+                    if (defaultUtc) {
                         timeZone = TimeZone.getTimeZone("UTC")
                     }
                 }
-                val parsed = sdf.parse(trimmed)
-                if (parsed != null) return parsed.time
+                val pos = ParsePosition(0)
+                val parsed = sdf.parse(input, pos)
+                if (parsed != null && pos.index == input.length && pos.errorIndex == -1) {
+                    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US).apply {
+                        time = parsed
+                    }
+                    val year = cal.get(Calendar.YEAR)
+                    if (year in 1970..2100) {
+                        return parsed.time
+                    }
+                }
             } catch (_: Exception) {
                 // try next pattern
             }
@@ -442,33 +615,123 @@ object FeedParser {
     fun resolveUrl(baseUrl: String, candidate: String): String {
         val trimmed = candidate.trim()
         if (trimmed.isBlank()) return ""
-        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
-        if (trimmed.startsWith("//")) return "https:$trimmed"
+        val lower = trimmed.lowercase(Locale.US)
+        if (lower.startsWith("javascript:") ||
+            lower.startsWith("data:") ||
+            lower.startsWith("vbscript:") ||
+            lower.startsWith("file:")
+        ) {
+            return ""
+        }
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return trimmed
+        }
+        if (trimmed.startsWith("//")) {
+            val baseScheme = baseUrl.toHttpUrlOrNull()?.scheme ?: "https"
+            return "$baseScheme:$trimmed"
+        }
         return try {
-            URI(baseUrl).resolve(trimmed).toString()
+            val resolved = URI(baseUrl).resolve(trimmed).toString()
+            val resolvedLower = resolved.lowercase(Locale.US)
+            if (resolvedLower.startsWith("http://") || resolvedLower.startsWith("https://")) {
+                resolved
+            } else {
+                ""
+            }
         } catch (_: Exception) {
-            trimmed
+            ""
         }
     }
 
+    /**
+     * Normalizes equivalent article URLs without over-normalizing distinct articles:
+     * - Normalizes scheme (http/https -> https) and lowercases host (removing www.)
+     * - Strips default ports (80/443) and URL fragments (#...)
+     * - Collapses duplicate path slashes and strips trailing slashes consistently
+     * - Strips known analytics/tracking query parameters while preserving meaningful query params
+     * - Preserves case sensitivity of paths and meaningful query values
+     */
     fun canonicalizeUrl(url: String): String {
+        val trimmed = url.trim()
+        val parsed = trimmed.toHttpUrlOrNull()
+        if (parsed != null) {
+            val scheme = if (parsed.scheme == "http" || parsed.scheme == "https") {
+                "https"
+            } else {
+                parsed.scheme.lowercase(Locale.US)
+            }
+            val host = parsed.host.lowercase(Locale.US).removePrefix("www.")
+            val isDefaultPort = (parsed.scheme == "http" && parsed.port == 80) ||
+                (parsed.scheme == "https" && parsed.port == 443)
+            val portSuffix = if (isDefaultPort) "" else ":${parsed.port}"
+            val cleanPath = parsed.encodedPath
+                .replace(Regex("/+"), "/")
+                .trimEnd('/')
+
+            val meaningfulParams = (0 until parsed.querySize)
+                .mapNotNull { idx ->
+                    val name = parsed.queryParameterName(idx)
+                    val value = parsed.queryParameterValue(idx)
+                    val lowerName = name.lowercase(Locale.US)
+                    if (lowerName.isBlank() ||
+                        lowerName.startsWith("utm_") ||
+                        lowerName in trackingParamExact
+                    ) {
+                        null
+                    } else {
+                        name to value
+                    }
+                }
+                .sortedWith(compareBy({ it.first }, { it.second ?: "" }))
+
+            val rebuilt = parsed.newBuilder()
+                .scheme(if (scheme == "http" || scheme == "https") "https" else scheme)
+                .host(host)
+                .apply {
+                    if (isDefaultPort) {
+                        port(443)
+                    }
+                    encodedPath(if (cleanPath.isEmpty()) "/" else cleanPath)
+                    query(null)
+                    fragment(null)
+                    for ((k, v) in meaningfulParams) {
+                        addQueryParameter(k, v)
+                    }
+                }
+                .build()
+
+            val serialized = rebuilt.toString()
+            // Remove trailing slash on root-only or path URLs consistently
+            val withoutTrailingSlash = if (cleanPath.isEmpty()) {
+                val queryPart = rebuilt.encodedQuery?.let { "?$it" } ?: ""
+                "$scheme://$host$portSuffix$queryPart"
+            } else {
+                serialized
+            }
+            return withoutTrailingSlash
+        }
+
+        // Fallback if non-HTTP or unparseable
         return try {
-            val uri = URI(url.trim())
-            val scheme = uri.scheme?.lowercase(Locale.US) ?: "https"
+            val uri = URI(trimmed)
+            val scheme = when (val s = uri.scheme?.lowercase(Locale.US)) {
+                null, "http", "https" -> "https"
+                else -> s
+            }
             val host = uri.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
-            val path = uri.path?.trimEnd('/') ?: ""
-            val cleanQuery = uri.query
+            val path = uri.path?.replace(Regex("/+"), "/")?.trimEnd('/') ?: ""
+            val cleanQuery = uri.rawQuery
                 ?.split("&")
                 ?.filter { param ->
                     val key = param.substringBefore("=").lowercase(Locale.US)
-                    !key.startsWith("utm_") && key != "fbclid" && key != "gclid" && key != "ref"
+                    key.isNotBlank() && !key.startsWith("utm_") && key !in trackingParamExact
                 }
                 ?.sorted()
                 ?.joinToString("&")
                 ?.takeIf { it.isNotBlank() }
             if (cleanQuery != null) "$scheme://$host$path?$cleanQuery" else "$scheme://$host$path"
         } catch (_: Exception) {
-            url.trim().lowercase(Locale.US)
+            trimmed
         }
     }
 
@@ -478,7 +741,7 @@ object FeedParser {
     }
 
     fun hostFromUrl(url: String): String {
-        return try {
+        return url.toHttpUrlOrNull()?.host?.removePrefix("www.") ?: try {
             URI(url).host?.removePrefix("www.") ?: url
         } catch (_: Exception) {
             url
