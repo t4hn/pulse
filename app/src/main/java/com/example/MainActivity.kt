@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -67,7 +68,7 @@ import com.example.ui.theme.PulseTheme
 import com.example.ui.viewmodel.DiscoverViewModel
 import com.example.ui.viewmodel.PulseViewModel
 
-private data class TopLevelNavItem(
+internal data class TopLevelNavItem(
     val route: PulseRoute,
     val label: String,
     val selectedIcon: ImageVector,
@@ -180,66 +181,25 @@ fun PulseApp(
     }
 
     PulseTheme(themeMode = preferences.themeMode) {
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            bottomBar = {
-                if (showBottomBar) {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 0.dp
-                    ) {
-                        topLevelItems.forEach { item ->
-                            val selected = currentDestination?.hasRoute(item.route::class) == true
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = {
-                                    navController.navigate(item.route) {
-                                        popUpTo(navController.graph.findStartDestination().id) {
-                                            saveState = true
-                                        }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                        contentDescription = item.label,
-                                        modifier = Modifier.size(21.dp)
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = item.label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1
-                                    )
-                                },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.primary,
-                                    selectedTextColor = MaterialTheme.colorScheme.primary,
-                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                ),
-                                modifier = Modifier.testTag(item.testTag)
-                            )
-                        }
+        PulseRootScaffold(
+            showBottomBar = showBottomBar,
+            topLevelItems = topLevelItems,
+            isSelected = { item -> currentDestination?.hasRoute(item.route::class) == true },
+            onSelectItem = { item ->
+                navController.navigate(item.route) {
+                    popUpTo(navController.graph.findStartDestination().id) {
+                        saveState = true
                     }
+                    launchSingleTop = true
+                    restoreState = true
                 }
-            }
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
+            },
+            snackbarHostState = snackbarHostState
+        ) {
+            NavHost(
+                navController = navController,
+                startDestination = PulseRoute.Feed
             ) {
-                NavHost(
-                    navController = navController,
-                    startDestination = PulseRoute.Feed
-                ) {
                     composable<PulseRoute.Feed> {
                         FeedScreen(
                             articles = feedArticles,
@@ -448,7 +408,6 @@ fun PulseApp(
             }
         }
     }
-}
 
 private fun openExternalUrl(context: Context, url: String) {
     runCatching {
@@ -468,5 +427,69 @@ private fun shareArticleLink(context: Context, title: String, url: String) {
             putExtra(Intent.EXTRA_TEXT, "$title\n$url")
         }
         context.startActivity(Intent.createChooser(sendIntent, "Share article"))
+    }
+}
+
+@Composable
+internal fun PulseRootScaffold(
+    showBottomBar: Boolean,
+    topLevelItems: List<TopLevelNavItem>,
+    isSelected: (TopLevelNavItem) -> Boolean,
+    onSelectItem: (TopLevelNavItem) -> Unit,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    content: @Composable () -> Unit
+) {
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        bottomBar = {
+            if (showBottomBar) {
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 0.dp,
+                    modifier = Modifier.testTag("bottom_navigation_bar")
+                ) {
+                    topLevelItems.forEach { item ->
+                        val selected = isSelected(item)
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { onSelectItem(item) },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                    contentDescription = item.label,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = item.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.primary,
+                                selectedTextColor = MaterialTheme.colorScheme.primary,
+                                indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            modifier = Modifier.testTag(item.testTag)
+                        )
+                    }
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+        ) {
+            content()
+        }
     }
 }
