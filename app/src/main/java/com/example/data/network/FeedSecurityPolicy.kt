@@ -1,5 +1,6 @@
 package com.example.data.network
 
+import kotlinx.coroutines.CancellationException
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -165,6 +166,8 @@ object FeedUrlValidator {
         // Resolve hostnames so DNS records pointing to private/loopback/metadata IPs are rejected before connect
         val resolved = try {
             dns.lookup(normalized)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             // Let OkHttp's connect phase report UnknownHostException cleanly if offline/unresolvable
             emptyList()

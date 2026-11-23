@@ -9,6 +9,9 @@ import com.example.data.network.InsecureConnectionException
 import com.example.data.network.UnsafeRedirectException
 import com.example.data.network.UnsafeUrlException
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -350,5 +353,81 @@ class FeedNetworkClientTest {
             runCatching { serverSocket.close() }
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun `cancelling HTTPS upgrade propagates CancellationException without triggering HTTP fallback`() = runTest {
+        val observedSchemes = mutableListOf<String>()
+        val client = FeedNetworkClient(
+            securityPolicy = FeedSecurityPolicy(
+                preferHttpsUpgrade = true,
+                cleartextPolicy = CleartextPolicy.ALLOW_EXPLICIT_HTTP
+            ),
+            dns = publicDummyDns,
+            clientBuilderCustomizer = { builder ->
+                builder.addInterceptor { chain ->
+                    val req = chain.request()
+                    observedSchemes.add(req.url.scheme)
+                    throw CancellationException("Cancelled during HTTPS upgrade")
+                }
+            }
+        )
+
+        var caughtCancellation = false
+        try {
+            client.fetchRaw("http://feeds.example.org/rss.xml")
+            fail("Expected CancellationException")
+        } catch (_: CancellationException) {
+            caughtCancellation = true
+        }
+        assertTrue(caughtCancellation)
+        assertEquals(listOf("https"), observedSchemes)
+    }
+
+    @Test
+    fun `cancelling coroutine between redirect hops propagates CancellationException without HTTP fallback`() = runTest {
+        val observedRequests = mutableListOf<String>()
+        val firstHopEntered = CompletableDeferred<Unit>()
+        lateinit var cancelTarget: kotlinx.coroutines.Job
+
+        val client = FeedNetworkClient(
+            securityPolicy = FeedSecurityPolicy(
+                preferHttpsUpgrade = true,
+                cleartextPolicy = CleartextPolicy.ALLOW_EXPLICIT_HTTP
+            ),
+            dns = publicDummyDns,
+            clientBuilderCustomizer = { builder ->
+                builder.addInterceptor { chain ->
+                    val req = chain.request()
+                    observedRequests.add(req.url.toString())
+                    cancelTarget.cancel()
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://feeds.example.org/hop-2")
+                        .body("".toResponseBody())
+                        .build()
+                }
+            }
+        )
+
+        var completedNormally = false
+        var caughtCancellation = false
+        cancelTarget = launch {
+            try {
+                client.fetchRaw("http://feeds.example.org/start")
+                completedNormally = true
+            } catch (e: CancellationException) {
+                caughtCancellation = true
+                throw e
+            }
+        }
+        cancelTarget.join()
+
+        assertTrue(caughtCancellation)
+        assertTrue(!completedNormally)
+        assertEquals(listOf("https://feeds.example.org/start"), observedRequests)
     }
 }

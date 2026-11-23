@@ -13,8 +13,10 @@ import com.example.data.local.PulseDao
 import com.example.data.local.PulseDatabase
 import com.example.data.local.SubscriptionEntity
 import com.example.data.local.UserPreferencesRepository
+import com.example.data.network.CleartextPolicy
 import com.example.data.network.FeedNetworkClient
 import com.example.data.network.FeedParser
+import com.example.data.network.FeedSecurityPolicy
 import com.example.data.repository.PulseRepository
 import com.example.model.DateRangeFilter
 import com.example.model.FeedScope
@@ -24,19 +26,29 @@ import com.example.model.ParsedFeed
 import com.example.model.ReadFilter
 import com.example.model.SavedSortOrder
 import com.example.ui.components.TimeFormatters
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.net.InetAddress
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -349,7 +361,124 @@ class PulseDatabaseAndSyncTest {
     }
 
     @Test
-    fun `migration 1 to 2 preserves existing data, merges duplicate canonicalKeys, and populates article_subscriptions`() = runTest {
+    fun `cancelling feed sync propagates CancellationException and does not record subscription error`() = runTest {
+        val publicDummyDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                return listOf(InetAddress.getByAddress(hostname, byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+            }
+        }
+        val cancelNetworkClient = FeedNetworkClient(
+            securityPolicy = FeedSecurityPolicy(
+                preferHttpsUpgrade = true,
+                cleartextPolicy = CleartextPolicy.ALLOWLIST_ONLY
+            ),
+            dns = publicDummyDns,
+            clientBuilderCustomizer = { builder ->
+                builder.addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    if (url.contains("cancel.example.org")) {
+                        throw CancellationException("Sync job cancelled")
+                    }
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(500)
+                        .message("Server Error")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                }
+            }
+        )
+        val syncRepo = PulseRepository(
+            dao = dao,
+            networkClient = cancelNetworkClient,
+            prefsRepo = UserPreferencesRepository(context),
+            database = db
+        )
+
+        val cancelSubId = dao.insertSubscription(
+            SubscriptionEntity(title = "Cancelled Feed", feedUrl = "https://cancel.example.org/rss.xml")
+        )
+        val errorSubId = dao.insertSubscription(
+            SubscriptionEntity(title = "Error Feed", feedUrl = "https://error.example.org/rss.xml")
+        )
+
+        // 1. Direct single-subscription refresh cancellation propagates and leaves sync status untouched
+        var singleCancelled = false
+        try {
+            syncRepo.refreshSubscription(cancelSubId)
+            fail("Expected CancellationException from refreshSubscription")
+        } catch (_: CancellationException) {
+            singleCancelled = true
+        }
+        assertTrue(singleCancelled)
+        val afterSingleCancel = dao.getSubscriptionById(cancelSubId)!!
+        assertNull(afterSingleCancel.lastError)
+        assertNull(afterSingleCancel.lastSyncedAt)
+
+        // 2. Coroutine cancellation during refreshAllActiveFeeds propagates through coroutineScope
+        val started = CompletableDeferred<Unit>()
+        var allCancelled = false
+        lateinit var refreshJob: kotlinx.coroutines.Job
+        val slowNetworkClient = FeedNetworkClient(
+            securityPolicy = FeedSecurityPolicy(),
+            dns = publicDummyDns,
+            clientBuilderCustomizer = { builder ->
+                builder.addInterceptor { chain ->
+                    val url = chain.request().url.toString()
+                    if (url.contains("cancel.example.org")) {
+                        started.complete(Unit)
+                        refreshJob.cancel()
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(302)
+                            .message("Found")
+                            .header("Location", "https://cancel.example.org/hop2")
+                            .body("".toResponseBody())
+                            .build()
+                    } else {
+                        Response.Builder()
+                            .request(chain.request())
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(500)
+                            .message("Server Error")
+                            .body("".toResponseBody())
+                            .build()
+                    }
+                }
+            }
+        )
+        val coopRepo = PulseRepository(
+            dao = dao,
+            networkClient = slowNetworkClient,
+            prefsRepo = UserPreferencesRepository(context),
+            database = db
+        )
+        refreshJob = launch {
+            try {
+                coopRepo.refreshAllActiveFeeds()
+            } catch (e: CancellationException) {
+                allCancelled = true
+                throw e
+            }
+        }
+        refreshJob.join()
+        assertTrue(allCancelled)
+        assertNull(dao.getSubscriptionById(cancelSubId)!!.lastError)
+        assertNull(dao.getSubscriptionById(cancelSubId)!!.lastSyncedAt)
+
+        // 3. Ordinary network failures (HTTP 500) continue to be handled and recorded normally
+        val errorResult = syncRepo.refreshSubscription(errorSubId)
+        assertTrue(errorResult.isFailure)
+        val afterError = dao.getSubscriptionById(errorSubId)!!
+        assertNotNull(afterError.lastError)
+        assertTrue(afterError.lastError!!.contains("500"))
+        assertNotNull(afterError.lastSyncedAt)
+    }
+
+    @Test
+    fun `migration 1 to 2 preserves authentic v1 schema data, constraints, and populates article_subscriptions`() = runTest {
         val dbFile = File(context.cacheDir, "pulse_v1_migration_test_${System.nanoTime()}.db")
         if (dbFile.exists()) dbFile.delete()
 
@@ -443,7 +572,7 @@ class PulseDatabaseAndSyncTest {
                     """.trimIndent()
                 )
                 sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_subscriptionId` ON `articles` (`subscriptionId`)")
-                sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_canonicalKey` ON `articles` (`canonicalKey`)")
+                sqLite.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_articles_canonicalKey` ON `articles` (`canonicalKey`)")
                 sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_publishedAt` ON `articles` (`publishedAt`)")
                 sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_isRead` ON `articles` (`isRead`)")
                 sqLite.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_isBookmarked` ON `articles` (`isBookmarked`)")
@@ -454,26 +583,34 @@ class PulseDatabaseAndSyncTest {
         }
 
         val writable = v1Helper.writableDatabase
+        writable.execSQL("INSERT INTO categories (id, name, sortOrder, isDefault, createdAt) VALUES (10, 'Technology', 0, 1, 100)")
+        writable.execSQL("INSERT INTO categories (id, name, sortOrder, isDefault, createdAt) VALUES (11, 'World News', 1, 1, 100)")
         writable.execSQL("INSERT INTO subscriptions (id, title, customTitle, feedUrl, isPaused, createdAt) VALUES (1, 'Feed One', NULL, 'https://one.example.org/rss', 0, 100)")
         writable.execSQL("INSERT INTO subscriptions (id, title, customTitle, feedUrl, isPaused, createdAt) VALUES (2, 'Feed Two', 'Custom Two', 'https://two.example.org/rss', 0, 100)")
+        writable.execSQL("INSERT INTO subscription_category_cross_ref (subscriptionId, categoryId) VALUES (1, 10)")
+        writable.execSQL("INSERT INTO subscription_category_cross_ref (subscriptionId, categoryId) VALUES (2, 11)")
+        writable.execSQL("INSERT INTO custom_feeds (id, name, categoryIdsCsv, subscriptionIdsCsv, unreadOnly, createdAt) VALUES (5, 'Tech Digest', '10', '1', 0, 100)")
 
-        // Two v1 rows sharing canonicalKey (e.g. from concurrent sync), plus 1 unique article
+        val keySharedStory = FeedParser.sha256(FeedParser.canonicalizeUrl("https://example.org/v1-bookmarked"))
+        val keyHistoryStory = FeedParser.sha256(FeedParser.canonicalizeUrl("https://example.org/v1-history"))
+        val keyRegularStory = FeedParser.sha256(FeedParser.canonicalizeUrl("https://example.org/v1-regular"))
+
         writable.execSQL(
             """
-            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, publishedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt)
-            VALUES ('dup-a', 'canon-shared', 1, 'Shared V1 Story', 'https://example.org/shared', 50000, 60000, 0, 1, 70000, NULL)
+            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, excerpt, author, publishedAt, updatedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt, engagementScore)
+            VALUES ('$keySharedStory', '$keySharedStory', 1, 'Bookmarked V1 Story', 'https://example.org/v1-bookmarked', 'Excerpt 1', 'Alice', 50000, 55000, 60000, 0, 1, 70000, NULL, 42)
             """.trimIndent()
         )
         writable.execSQL(
             """
-            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, publishedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt)
-            VALUES ('dup-b', 'canon-shared', 2, 'Shared V1 Story', 'https://example.org/shared?utm_source=two', 50000, 61000, 1, 0, NULL, 80000)
+            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, excerpt, author, publishedAt, updatedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt, engagementScore)
+            VALUES ('$keyHistoryStory', '$keyHistoryStory', 2, 'History V1 Story', 'https://example.org/v1-history', 'Excerpt 2', 'Bob', 45000, NULL, 61000, 1, 0, NULL, 80000, NULL)
             """.trimIndent()
         )
         writable.execSQL(
             """
-            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, publishedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt)
-            VALUES ('uniq-1', 'canon-uniq', 1, 'Unique V1 Story', 'https://example.org/uniq', 40000, 62000, 0, 0, NULL, NULL)
+            INSERT INTO articles (id, canonicalKey, subscriptionId, title, url, excerpt, author, publishedAt, updatedAt, fetchedAt, isRead, isBookmarked, bookmarkedAt, lastOpenedAt, engagementScore)
+            VALUES ('$keyRegularStory', '$keyRegularStory', 1, 'Regular V1 Story', 'https://example.org/v1-regular', 'Excerpt 3', NULL, 40000, NULL, 62000, 0, 0, NULL, NULL, NULL)
             """.trimIndent()
         )
         writable.close()
@@ -486,25 +623,69 @@ class PulseDatabaseAndSyncTest {
 
         try {
             val migratedDao = migratedDb.pulseDao()
-            assertEquals(2, migratedDao.getTotalArticleCountOnce())
+            val migratedRepo = PulseRepository(
+                dao = migratedDao,
+                networkClient = FeedNetworkClient(),
+                prefsRepo = UserPreferencesRepository(context),
+                database = migratedDb
+            )
 
-            val shared = migratedDao.getArticleByCanonicalKey("canon-shared")
-            assertNotNull(shared)
-            // Merged read, bookmark, and reading history states
-            assertTrue(shared!!.isBookmarked)
-            assertTrue(shared.isRead)
-            assertEquals(70000L, shared.bookmarkedAt)
-            assertEquals(80000L, shared.lastOpenedAt)
-            assertEquals(50000L, shared.publishedAt)
-            assertEquals("Feed One", shared.sourceNameSnapshot)
+            assertEquals(3, migratedDao.getTotalArticleCountOnce())
+            assertEquals(2, migratedDao.getCategoriesOnce().size)
+            assertEquals(2, migratedDao.getSubscriptionsOnce().size)
+            assertEquals(1, migratedDao.observeCustomFeeds().first().size)
 
-            val associations = migratedDao.getAssociationsForArticle(shared.id)
-            assertEquals(setOf(1L, 2L), associations.map { it.subscriptionId }.toSet())
+            val bookmarked = migratedDao.getArticleByCanonicalKey(keySharedStory)!!
+            assertTrue(bookmarked.isBookmarked)
+            assertEquals(70000L, bookmarked.bookmarkedAt)
+            assertEquals(50000L, bookmarked.publishedAt)
+            assertEquals(55000L, bookmarked.updatedAt)
+            assertEquals(42, bookmarked.engagementScore)
+            assertEquals("Feed One", bookmarked.sourceNameSnapshot)
+            assertEquals(setOf(1L), migratedDao.getAssociationsForArticle(bookmarked.id).map { it.subscriptionId }.toSet())
 
-            val unique = migratedDao.getArticleByCanonicalKey("canon-uniq")
-            assertNotNull(unique)
-            assertEquals(40000L, unique!!.publishedAt)
-            assertEquals(1, migratedDao.getAssociationsForArticle(unique.id).size)
+            val history = migratedDao.getArticleByCanonicalKey(keyHistoryStory)!!
+            assertTrue(history.isRead)
+            assertEquals(80000L, history.lastOpenedAt)
+            assertEquals("Custom Two", history.sourceNameSnapshot)
+            assertEquals(setOf(2L), migratedDao.getAssociationsForArticle(history.id).map { it.subscriptionId }.toSet())
+
+            // Verify v2 cross-source linking & SET NULL unsubscribe behavior work cleanly after migration
+            val sub2 = migratedDao.getSubscriptionById(2L)!!
+            migratedRepo.persistParsedFeed(
+                sub = sub2,
+                parsed = ParsedFeed(
+                    title = sub2.title,
+                    siteUrl = null,
+                    description = null,
+                    feedUrl = sub2.feedUrl,
+                    articles = listOf(
+                        ParsedArticle(
+                            guid = "v2-cross",
+                            title = "Bookmarked V1 Story",
+                            url = "https://www.example.org/v1-bookmarked?utm_source=feedtwo",
+                            excerpt = null,
+                            contentHtml = null,
+                            author = null,
+                            thumbnailUrl = null,
+                            publishedAt = 50000L,
+                            updatedAt = null
+                        )
+                    )
+                ),
+                fetchedAt = 90000L
+            )
+            assertEquals(3, migratedDao.getTotalArticleCountOnce())
+            assertEquals(setOf(1L, 2L), migratedDao.getAssociationsForArticle(bookmarked.id).map { it.subscriptionId }.toSet())
+
+            // Unsubscribing from Feed One keeps Bookmarked V1 Story (now linked to Feed Two) & removes unbookmarked Regular V1 Story
+            migratedRepo.deleteSubscription(1L)
+            val survivingBookmarked = migratedDao.getArticleById(bookmarked.id)
+            assertNotNull(survivingBookmarked)
+            assertEquals(2L, survivingBookmarked!!.subscriptionId)
+            assertEquals("Custom Two", survivingBookmarked.sourceNameSnapshot)
+            assertNull(migratedDao.getArticleById(keyRegularStory))
+            assertNotNull(migratedDao.getArticleById(history.id))
         } finally {
             migratedDb.close()
             dbFile.delete()

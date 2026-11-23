@@ -19,6 +19,7 @@ import com.example.model.SyncSummary
 import com.example.model.ThemeMode
 import com.example.model.UserPreferences
 import com.example.worker.FeedSyncWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -289,6 +290,8 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     _statusMessage.value = msg
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (!silent) {
                     _statusMessage.value = e.message ?: "Refresh failed"
@@ -302,12 +305,15 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshSubscription(subscriptionId: Long) {
         viewModelScope.launch {
             _isSyncing.value = true
-            val result = repo.refreshSubscription(subscriptionId)
-            _isSyncing.value = false
-            result.onSuccess { count ->
-                _statusMessage.value = if (count > 0) "Fetched $count new articles" else "Feed is up to date"
-            }.onFailure { err ->
-                _statusMessage.value = err.message ?: "Feed sync failed"
+            try {
+                val result = repo.refreshSubscription(subscriptionId)
+                result.onSuccess { count ->
+                    _statusMessage.value = if (count > 0) "Fetched $count new articles" else "Feed is up to date"
+                }.onFailure { err ->
+                    _statusMessage.value = err.message ?: "Feed sync failed"
+                }
+            } finally {
+                _isSyncing.value = false
             }
         }
     }

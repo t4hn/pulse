@@ -9,6 +9,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.PulseApplication
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
 
 class FeedSyncWorker(
@@ -22,6 +23,8 @@ class FeedSyncWorker(
             app.repository.ensureSeeded()
             app.repository.refreshAllActiveFeeds()
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             Result.retry()
         }

@@ -29,6 +29,7 @@ import com.example.model.SavedSortOrder
 import com.example.model.SubscriptionInfo
 import com.example.model.SuggestedFeedsCatalog
 import com.example.model.SyncSummary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -427,6 +428,8 @@ class PulseRepository(
                 lastModified = response.lastModified
             )
             Triple(sub, addedCount, null)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             val message = e.message?.take(180) ?: "Failed to sync feed"
             dao.updateSubscriptionSyncStatus(
@@ -524,14 +527,22 @@ class PulseRepository(
     }
 
     suspend fun discoverFeeds(queryOrUrl: String): Result<List<DiscoveredFeedPreview>> {
-        return runCatching {
-            networkClient.discoverAndPreviewFeeds(queryOrUrl)
+        return try {
+            Result.success(networkClient.discoverAndPreviewFeeds(queryOrUrl))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
     suspend fun previewFeed(feedUrl: String): Result<DiscoveredFeedPreview> {
-        return runCatching {
-            networkClient.previewFeed(feedUrl)
+        return try {
+            Result.success(networkClient.previewFeed(feedUrl))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -542,7 +553,7 @@ class PulseRepository(
         description: String?,
         categoryIds: List<Long>
     ): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val parsedFeedUrl = FeedUrlValidator.parseAndNormalizeUserUrl(feedUrl)
             FeedUrlValidator.validateUrlTarget(
                 parsedFeedUrl,
@@ -556,7 +567,7 @@ class PulseRepository(
                 if (categoryIds.isNotEmpty()) {
                     dao.setCategoriesForSubscription(existing.id, categoryIds)
                 }
-                return@runCatching existing.id
+                return@withContext Result.success(existing.id)
             }
             val subId = dao.insertSubscription(
                 SubscriptionEntity(
@@ -573,7 +584,11 @@ class PulseRepository(
             if (inserted != null) {
                 syncSingleSubscriptionInternal(inserted)
             }
-            subId
+            Result.success(subId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 

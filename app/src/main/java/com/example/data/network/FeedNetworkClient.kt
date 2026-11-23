@@ -1,7 +1,10 @@
 package com.example.data.network
 
 import com.example.model.DiscoveredFeedPreview
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.HttpUrl
@@ -72,6 +75,8 @@ class FeedNetworkClient(
                 val upgraded = parsed.newBuilder().scheme("https").build()
                 try {
                     return@withContext executeWithSafeRedirects(upgraded, etag, lastModified)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (httpsError: Exception) {
                     if (httpsError is FeedNetworkSecurityException &&
                         httpsError !is InsecureConnectionException
@@ -95,7 +100,7 @@ class FeedNetworkClient(
         executeWithSafeRedirects(parsed, etag, lastModified)
     }
 
-    private fun executeWithSafeRedirects(
+    private suspend fun executeWithSafeRedirects(
         initialUrl: HttpUrl,
         etag: String?,
         lastModified: String?
@@ -104,6 +109,7 @@ class FeedNetworkClient(
         var redirectsFollowed = 0
 
         while (true) {
+            currentCoroutineContext().ensureActive()
             FeedUrlValidator.validateUrlTarget(currentUrl, securityPolicy, dns)
             if (!currentUrl.isHttps && !securityPolicy.isCleartextPermitted(currentUrl.host)) {
                 throw InsecureConnectionException(
@@ -303,7 +309,7 @@ class FeedNetworkClient(
 
         val previews = mutableListOf<DiscoveredFeedPreview>()
         for (candidate in candidateUrls.distinct().take(4)) {
-            runCatching {
+            try {
                 val validated = FeedUrlValidator.parseAndNormalizeUserUrl(candidate)
                 FeedUrlValidator.validateUrlTarget(validated, securityPolicy, dns)
                 val resp = fetchRaw(validated.toString())
@@ -320,6 +326,10 @@ class FeedNetworkClient(
                         )
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Skip unreachable or non-feed candidate URLs
             }
         }
         previews
