@@ -243,8 +243,10 @@ class ArticleRowTest {
                 composeTestRule.onAllNodesWithTag("read_down_arrow_persist-1").fetchSemanticsNodes().isNotEmpty()
             }
             composeTestRule.onNodeWithTag("read_down_arrow_persist-1").performClick()
+            composeTestRule.onNodeWithTag("toggle_bookmark_persist-1").performClick()
             composeTestRule.waitUntil(timeoutMillis = 5_000L) {
-                runBlocking { db.pulseDao().getArticleById("persist-1")?.isRead == true }
+                val persisted = runBlocking { db.pulseDao().getArticleById("persist-1") }
+                persisted?.isRead == true && persisted.isBookmarked
             }
             composeTestRule.onNodeWithTag("read_down_arrow_persist-1").assertIsSelected()
 
@@ -258,6 +260,7 @@ class ArticleRowTest {
                 .build()
             val reopenedArticle = runBlocking { db.pulseDao().getArticleById("persist-1")!! }
             assertTrue(reopenedArticle.isRead)
+            assertTrue(reopenedArticle.isBookmarked)
         } finally {
             db.close()
             context.deleteDatabase(dbName)
@@ -265,7 +268,7 @@ class ArticleRowTest {
     }
 
     @Test
-    fun `row without description is compact with inline right-side bookmark and balanced controls`() {
+    fun `row without description keeps bookmark in compact bottom action row on the right`() {
         val noDescArticle = sampleArticle(
             id = "no-desc",
             title = "Short headline",
@@ -292,34 +295,31 @@ class ArticleRowTest {
         val downBounds = composeTestRule.onNodeWithTag("read_down_arrow_no-desc").getUnclippedBoundsInRoot()
         val titleBounds = composeTestRule.onNodeWithText("Short headline", useUnmergedTree = true)
             .getUnclippedBoundsInRoot()
+        val actionRowBounds = composeTestRule.onNodeWithTag("article_action_row_no-desc", useUnmergedTree = true)
+            .getUnclippedBoundsInRoot()
         val bookmarkBounds = composeTestRule.onNodeWithTag("toggle_bookmark_no-desc").getUnclippedBoundsInRoot()
 
-        // Eliminates excess empty space beneath the title (only bottom padding + 0.5dp divider remain)
-        val spaceBelowTitle = rowBounds.bottom - titleBounds.bottom
+        // Bookmark sits underneath the article content inside a compact bottom action row on the right
+        assertTrue(actionRowBounds.top >= titleBounds.bottom)
+        assertTrue(bookmarkBounds.top >= titleBounds.bottom)
+        assertTrue(actionRowBounds.height <= 36.dp)
         assertTrue(
-            "Expected minimal space below title <= 10.dp, was $spaceBelowTitle (row=${rowBounds.height}, title=${titleBounds.height})",
-            spaceBelowTitle <= 10.dp
-        )
-        assertTrue(
-            "Expected compact row height <= 90.dp under test font metrics, was ${rowBounds.height}",
-            rowBounds.height <= 90.dp
+            "Expected minimal space below action row <= 10.dp, was ${rowBounds.bottom - actionRowBounds.bottom}",
+            rowBounds.bottom - actionRowBounds.bottom <= 10.dp
         )
 
-        // Left arrows sit to the left of content, bookmark sits inline to the right of content
+        val rowMidX = (rowBounds.left.value + rowBounds.right.value) / 2f
+        assertTrue(bookmarkBounds.left.value > rowMidX)
+        assertTrue(bookmarkBounds.top >= actionRowBounds.top)
+        assertTrue(bookmarkBounds.bottom <= actionRowBounds.bottom)
+
+        // Left arrows remain on the far left of content
         assertTrue(upBounds.right <= titleBounds.left)
         assertTrue(downBounds.right <= titleBounds.left)
-        assertTrue(titleBounds.right <= bookmarkBounds.left)
-
-        // Bookmark sits cleanly inside row vertical bounds and is balanced near the content area
-        assertTrue(bookmarkBounds.top >= rowBounds.top)
-        assertTrue(bookmarkBounds.bottom <= rowBounds.bottom)
-        val rowCenterY = (rowBounds.top.value + rowBounds.bottom.value) / 2f
-        val bookmarkCenterY = (bookmarkBounds.top.value + bookmarkBounds.bottom.value) / 2f
-        assertTrue(kotlin.math.abs(rowCenterY - bookmarkCenterY) <= 4f)
     }
 
     @Test
-    fun `long titles and descriptions expand row naturally without clipping or overlapping controls`() {
+    fun `long titles and descriptions expand row naturally without clipping and keep bookmark below content`() {
         val shortArticle = sampleArticle(
             id = "short",
             title = "Brief title",
@@ -362,6 +362,8 @@ class ArticleRowTest {
         val longTitleBounds = longTitleNode.getUnclippedBoundsInRoot()
         val longExcerptBounds = longExcerptNode.getUnclippedBoundsInRoot()
         val longUpBounds = composeTestRule.onNodeWithTag("read_up_arrow_long").getUnclippedBoundsInRoot()
+        val longActionRowBounds = composeTestRule.onNodeWithTag("article_action_row_long", useUnmergedTree = true)
+            .getUnclippedBoundsInRoot()
         val longBookmarkBounds = composeTestRule.onNodeWithTag("toggle_bookmark_long").getUnclippedBoundsInRoot()
 
         val titleLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
@@ -389,15 +391,16 @@ class ArticleRowTest {
             "Expected row with description to expand beyond short row: short=${shortBounds.height}, long=${longBounds.height}",
             longBounds.height > shortBounds.height + 30.dp
         )
-        assertTrue(longBounds.bottom - longExcerptBounds.bottom <= 10.dp)
         assertTrue(longUpBounds.right <= longTitleBounds.left)
-        assertTrue(longTitleBounds.right <= longBookmarkBounds.left)
-        assertTrue(longExcerptBounds.right <= longBookmarkBounds.left)
+        assertTrue(longUpBounds.right <= longExcerptBounds.left)
         assertTrue(longTitleBounds.bottom <= longExcerptBounds.top + 1.dp)
+        assertTrue(longActionRowBounds.top >= longExcerptBounds.bottom)
+        assertTrue(longBookmarkBounds.top >= longExcerptBounds.bottom)
+        assertTrue(longBounds.bottom - longActionRowBounds.bottom <= 10.dp)
     }
 
     @Test
-    fun `thumbnail rows keep 48dp thumbnail dimensions and position bookmark cleanly on the right`() {
+    fun `thumbnail rows keep 48dp thumbnail dimensions and place bookmark in action row beneath content`() {
         val withThumb = sampleArticle(
             id = "with-thumb",
             title = "Story with preview thumbnail",
@@ -449,7 +452,8 @@ class ArticleRowTest {
         assertEquals(48f, thumbBounds.width.value, 0.5f)
         assertEquals(48f, thumbBounds.height.value, 0.5f)
         assertTrue(titleWithThumbBounds.right <= thumbBounds.left)
-        assertTrue(thumbBounds.right <= bookmarkWithThumb.left)
+        assertTrue(bookmarkWithThumb.top >= thumbBounds.bottom)
+        assertTrue(bookmarkWithThumb.top >= titleWithThumbBounds.bottom)
         assertEquals(bookmarkWithoutThumb.right.value, bookmarkWithThumb.right.value, 0.5f)
     }
 

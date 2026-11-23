@@ -229,17 +229,6 @@ fun ArticleRow(
                                 )
                             )
                         }
-
-                        if (!article.author.isNullOrBlank() && preferences.feedDensity != FeedDensity.COMPACT) {
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = article.author,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
                     }
 
                     if (preferences.feedDensity != FeedDensity.EXPANDED &&
@@ -257,15 +246,15 @@ fun ArticleRow(
                                 .background(MaterialTheme.colorScheme.surfaceVariant)
                         )
                     }
-
-                    Spacer(modifier = Modifier.width(2.dp))
-
-                    BookmarkActionButton(
-                        articleId = article.id,
-                        isBookmarked = article.isBookmarked,
-                        onToggleBookmark = onToggleBookmark
-                    )
                 }
+
+                ArticleActionRow(
+                    articleId = article.id,
+                    author = article.author,
+                    showAuthor = preferences.feedDensity != FeedDensity.COMPACT,
+                    isBookmarked = article.isBookmarked,
+                    onToggleBookmark = onToggleBookmark
+                )
             }
         }
 
@@ -277,6 +266,47 @@ fun ArticleRow(
 }
 
 @Composable
+private fun ArticleActionRow(
+    articleId: String,
+    author: String?,
+    showAuthor: Boolean,
+    isBookmarked: Boolean,
+    onToggleBookmark: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp)
+            .testTag("article_action_row_$articleId"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (!author.isNullOrBlank() && showAuthor) {
+            Text(
+                text = author,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        } else {
+            Spacer(modifier = Modifier.weight(1f))
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BookmarkActionButton(
+                articleId = articleId,
+                isBookmarked = isBookmarked,
+                onToggleBookmark = onToggleBookmark
+            )
+        }
+    }
+}
+
+@Composable
 private fun BookmarkActionButton(
     articleId: String,
     isBookmarked: Boolean,
@@ -284,7 +314,7 @@ private fun BookmarkActionButton(
 ) {
     Box(
         modifier = Modifier
-            .size(width = 40.dp, height = 44.dp)
+            .size(width = 40.dp, height = 32.dp)
             .clip(RoundedCornerShape(6.dp))
             .testTag("toggle_bookmark_$articleId")
             .clickable(
