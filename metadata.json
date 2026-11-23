@@ -1,0 +1,6 @@
+{
+  "name": "PULSE",
+  "description": "Personal RSS and Atom content aggregator with a dark, compact, user-controlled reading experience.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
