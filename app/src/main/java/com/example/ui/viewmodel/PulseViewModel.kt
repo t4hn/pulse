@@ -5,7 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.PulseApplication
 import com.example.model.ArticleItem
-import com.example.model.CategoryInfo
+import com.example.model.BranchInfo
+import com.example.model.BranchNameUtils
 import com.example.model.CustomFeedInfo
 import com.example.model.DateRangeFilter
 import com.example.model.FeedDensity
@@ -48,7 +49,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val preferences: StateFlow<UserPreferences> = prefsRepo.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
-    val categories: StateFlow<List<CategoryInfo>> = repo.categoriesFlow
+    val branches: StateFlow<List<BranchInfo>> = repo.branchesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val subscriptions: StateFlow<List<SubscriptionInfo>> = repo.subscriptionsFlow
@@ -66,7 +67,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         preferences
     ) { overrideSort, prefs ->
         overrideSort ?: prefs.defaultSortOrder
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), FeedSortOrder.NEWEST_FIRST)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), FeedSortOrder.HOT)
 
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
@@ -77,7 +78,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
-    // Paginated unified feed
     private val _feedLimit = MutableStateFlow(PAGE_SIZE)
 
     val feedTotalCount: StateFlow<Int> = combine(
@@ -114,7 +114,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val totalUnreadCount: StateFlow<Int> = repo.totalUnreadCountFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    // Saved items (dedicated SQL query, no 1,500 cap, paginated)
     private val _savedSortOrder = MutableStateFlow(SavedSortOrder.BOOKMARKED_NEWEST)
     val savedSortOrder: StateFlow<SavedSortOrder> = _savedSortOrder.asStateFlow()
 
@@ -137,7 +136,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         repo.observeSavedArticles(sortOrder, unreadOnly, limit)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // History items (dedicated SQL query, no 1,500 cap, paginated)
     private val _historyLimit = MutableStateFlow(PAGE_SIZE)
 
     val historyTotalCount: StateFlow<Int> = repo.observeHistoryCount()
@@ -147,7 +145,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         .flatMapLatest { limit -> repo.observeHistoryArticles(limit) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Search (dedicated SQL query across entire archive, paginated)
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -185,7 +182,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    // Subscription detail pagination
     private val _subscriptionArticleLimit = MutableStateFlow(PAGE_SIZE)
 
     init {
@@ -264,6 +260,14 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     fun setFeedScope(scope: FeedScope) {
         _feedScope.value = scope
         _feedLimit.value = PAGE_SIZE
+    }
+
+    fun openBranchByHandleOrId(handleOrSlug: String) {
+        val cleanSlug = BranchNameUtils.normalizeSlug(handleOrSlug)
+        val matched = branches.value.firstOrNull { it.slug.equals(cleanSlug, ignoreCase = true) }
+        if (matched != null) {
+            setFeedScope(FeedScope.Branch(matched.id, matched.slug, matched.name))
+        }
     }
 
     fun setSessionSortOrder(sortOrder: FeedSortOrder) {
@@ -396,7 +400,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         _searchLimit.value = PAGE_SIZE
     }
 
-    // Subscription & Category management
+    // Subscription & Branch management
     fun setSubscriptionPaused(subscriptionId: Long, paused: Boolean) {
         viewModelScope.launch {
             repo.setSubscriptionPaused(subscriptionId, paused)
@@ -409,9 +413,27 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setSubscriptionCategories(subscriptionId: Long, categoryIds: List<Long>) {
+    fun setSubscriptionBranches(subscriptionId: Long, branchIds: List<Long>) {
         viewModelScope.launch {
-            repo.setSubscriptionCategories(subscriptionId, categoryIds)
+            repo.setSubscriptionBranches(subscriptionId, branchIds)
+        }
+    }
+
+    fun addSourceToBranch(subscriptionId: Long, branchId: Long) {
+        viewModelScope.launch {
+            repo.addSourceToBranch(subscriptionId, branchId)
+            val branchHandle = branches.value.firstOrNull { it.id == branchId }?.handle ?: "branch"
+            val subName = subscriptions.value.firstOrNull { it.id == subscriptionId }?.displayTitle ?: "Source"
+            _statusMessage.value = "Added $subName to $branchHandle"
+        }
+    }
+
+    fun removeSourceFromBranch(subscriptionId: Long, branchId: Long) {
+        viewModelScope.launch {
+            repo.removeSourceFromBranch(subscriptionId, branchId)
+            val branchHandle = branches.value.firstOrNull { it.id == branchId }?.handle ?: "branch"
+            val subName = subscriptions.value.firstOrNull { it.id == subscriptionId }?.displayTitle ?: "Source"
+            _statusMessage.value = "Removed $subName from $branchHandle (still subscribed)"
         }
     }
 
@@ -426,45 +448,54 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createCategory(name: String) {
+    fun createBranch(name: String) {
         viewModelScope.launch {
-            repo.createCategory(name)
-                .onSuccess { _statusMessage.value = "Created category \"$name\"" }
+            repo.createBranch(name)
+                .onSuccess {
+                    val handle = BranchNameUtils.formatHandle(name)
+                    _statusMessage.value = "Created $handle"
+                }
                 .onFailure { _statusMessage.value = it.message }
         }
     }
 
-    fun renameCategory(categoryId: Long, newName: String) {
+    fun renameBranch(branchId: Long, newName: String) {
         viewModelScope.launch {
-            repo.renameCategory(categoryId, newName)
-                .onSuccess { _statusMessage.value = "Renamed category" }
+            repo.renameBranch(branchId, newName)
+                .onSuccess { updated ->
+                    val current = _feedScope.value
+                    if (current is FeedScope.Branch && current.branchId == branchId) {
+                        _feedScope.value = FeedScope.Branch(updated.id, updated.slug, updated.name)
+                    }
+                    _statusMessage.value = "Renamed to //${updated.slug}"
+                }
                 .onFailure { _statusMessage.value = it.message }
         }
     }
 
-    fun deleteCategory(categoryId: Long) {
+    fun deleteBranch(branchId: Long) {
         viewModelScope.launch {
             val current = _feedScope.value
-            if (current is FeedScope.Category && current.categoryId == categoryId) {
+            if (current is FeedScope.Branch && current.branchId == branchId) {
                 _feedScope.value = FeedScope.All
             }
-            repo.deleteCategory(categoryId)
-            _statusMessage.value = "Category deleted"
+            repo.deleteBranch(branchId)
+            _statusMessage.value = "Branch deleted (sources remain subscribed)"
         }
     }
 
     fun createCustomFeed(
         name: String,
-        categoryIds: List<Long>,
+        branchIds: List<Long>,
         subscriptionIds: List<Long>,
         unreadOnly: Boolean
     ) {
         viewModelScope.launch {
-            repo.createCustomFeed(name, categoryIds, subscriptionIds, unreadOnly)
+            repo.createCustomFeed(name, branchIds, subscriptionIds, unreadOnly)
                 .onSuccess { id ->
                     _feedScope.value = FeedScope.CustomFeed(id, name.trim())
                     _feedLimit.value = PAGE_SIZE
-                    _statusMessage.value = "Created custom feed \"$name\""
+                    _statusMessage.value = "Created custom view \"$name\""
                 }
                 .onFailure { _statusMessage.value = it.message }
         }
@@ -481,7 +512,6 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Preferences
     fun setFeedDensity(density: FeedDensity) = viewModelScope.launch { prefsRepo.setFeedDensity(density) }
     fun setDefaultSortOrder(order: FeedSortOrder) = viewModelScope.launch { prefsRepo.setDefaultSortOrder(order) }
     fun setShowThumbnails(show: Boolean) = viewModelScope.launch { prefsRepo.setShowThumbnails(show) }

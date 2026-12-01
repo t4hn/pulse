@@ -26,6 +26,117 @@ object FeedQueryBuilder {
         return SimpleSQLiteQuery(sql, args.toTypedArray())
     }
 
+    /**
+     * Fetches a branch-representative candidate pool for Hot ranking in minSdk-24-compatible SQLite
+     * without duplicating canonical articles. For //all, combines recent global items, top
+     * engagement-scored items, and recent items per active branch so quieter branches are never
+     * crowded out before diversity re-ranking.
+     */
+    fun buildHotCandidatePoolQuery(
+        scope: FeedScope,
+        customFeed: CustomFeedInfo?,
+        activeBranchIds: List<Long>,
+        requestedLimit: Int
+    ): SupportSQLiteQuery {
+        val candidatePoolLimit = maxOf(requestedLimit * 4, 240)
+        if (scope !is FeedScope.All || activeBranchIds.isEmpty()) {
+            val args = mutableListOf<Any>()
+            val whereClause = buildScopeWhereClause(scope, customFeed, args)
+            val sql = """
+                SELECT a.* FROM articles a
+                $whereClause
+                ORDER BY (a.publishedAt IS NULL) ASC,
+                         COALESCE(a.publishedAt, a.fetchedAt) DESC,
+                         COALESCE(a.engagementScore, -1) DESC,
+                         a.fetchedAt DESC,
+                         a.id ASC
+                LIMIT ?
+            """.trimIndent()
+            args.add(candidatePoolLimit)
+            return SimpleSQLiteQuery(sql, args.toTypedArray())
+        }
+
+        val cappedBranches = activeBranchIds.take(40)
+        val perBranchLimit = maxOf(requestedLimit / 2, 24).coerceAtMost(40)
+        val globalRecentLimit = maxOf(requestedLimit * 2, 120)
+        val globalEngagedLimit = maxOf(requestedLimit, 60)
+
+        val args = mutableListOf<Any>()
+        val inConditions = mutableListOf<String>()
+
+        // 1. Fresh global active items (including unbranched feeds)
+        inConditions.add(
+            """
+            a.id IN (
+                SELECT a0.id FROM articles a0
+                WHERE EXISTS (
+                    SELECT 1 FROM article_subscriptions asub
+                    INNER JOIN subscriptions s ON s.id = asub.subscriptionId
+                    WHERE asub.articleId = a0.id AND s.isPaused = 0
+                )
+                ORDER BY (a0.publishedAt IS NULL) ASC,
+                         COALESCE(a0.publishedAt, a0.fetchedAt) DESC,
+                         a0.fetchedAt DESC
+                LIMIT ?
+            )
+            """.trimIndent()
+        )
+        args.add(globalRecentLimit)
+
+        // 2. High-engagement recent items when sources provide engagement scores
+        inConditions.add(
+            """
+            a.id IN (
+                SELECT a1.id FROM articles a1
+                WHERE a1.engagementScore IS NOT NULL AND a1.engagementScore > 0
+                  AND EXISTS (
+                    SELECT 1 FROM article_subscriptions asub
+                    INNER JOIN subscriptions s ON s.id = asub.subscriptionId
+                    WHERE asub.articleId = a1.id AND s.isPaused = 0
+                )
+                ORDER BY a1.engagementScore DESC,
+                         (a1.publishedAt IS NULL) ASC,
+                         COALESCE(a1.publishedAt, a1.fetchedAt) DESC
+                LIMIT ?
+            )
+            """.trimIndent()
+        )
+        args.add(globalEngagedLimit)
+
+        // 3. Per-branch fresh items so low-volume branches still compete on //all
+        for (branchId in cappedBranches) {
+            inConditions.add(
+                """
+                a.id IN (
+                    SELECT ab.id FROM articles ab
+                    WHERE EXISTS (
+                        SELECT 1 FROM article_subscriptions asub
+                        INNER JOIN subscriptions s ON s.id = asub.subscriptionId
+                        INNER JOIN subscription_branch_cross_ref sb ON sb.subscriptionId = s.id
+                        WHERE asub.articleId = ab.id AND s.isPaused = 0 AND sb.branchId = ?
+                    )
+                    ORDER BY (ab.publishedAt IS NULL) ASC,
+                             COALESCE(ab.publishedAt, ab.fetchedAt) DESC,
+                             ab.fetchedAt DESC
+                    LIMIT ?
+                )
+                """.trimIndent()
+            )
+            args.add(branchId)
+            args.add(perBranchLimit)
+        }
+
+        val sql = """
+            SELECT a.* FROM articles a
+            WHERE (${inConditions.joinToString(" OR ")})
+            ORDER BY (a.publishedAt IS NULL) ASC,
+                     COALESCE(a.publishedAt, a.fetchedAt) DESC,
+                     a.fetchedAt DESC,
+                     a.id ASC
+        """.trimIndent()
+        return SimpleSQLiteQuery(sql, args.toTypedArray())
+    }
+
     fun buildFeedCountQuery(
         scope: FeedScope,
         customFeed: CustomFeedInfo?
@@ -70,14 +181,14 @@ object FeedQueryBuilder {
                 )
                 """.trimIndent()
             }
-            is FeedScope.Category -> {
-                args.add(scope.categoryId)
+            is FeedScope.Branch -> {
+                args.add(scope.branchId)
                 """
                 WHERE EXISTS (
                     SELECT 1 FROM article_subscriptions asub
                     INNER JOIN subscriptions s ON s.id = asub.subscriptionId
-                    INNER JOIN subscription_category_cross_ref sc ON sc.subscriptionId = s.id
-                    WHERE asub.articleId = a.id AND s.isPaused = 0 AND sc.categoryId = ?
+                    INNER JOIN subscription_branch_cross_ref sb ON sb.subscriptionId = s.id
+                    WHERE asub.articleId = a.id AND s.isPaused = 0 AND sb.branchId = ?
                 )
                 """.trimIndent()
             }
@@ -101,21 +212,21 @@ object FeedQueryBuilder {
                     """.trimIndent()
                 } else {
                     val hasSubs = customFeed.subscriptionIds.isNotEmpty()
-                    val hasCats = customFeed.categoryIds.isNotEmpty()
+                    val hasBranches = customFeed.branchIds.isNotEmpty()
                     val unreadFilter = if (customFeed.unreadOnly) "a.isRead = 0 AND " else ""
 
                     val sourceCondition = when {
-                        hasSubs && hasCats -> {
+                        hasSubs && hasBranches -> {
                             val subPlaceholders = customFeed.subscriptionIds.joinToString(",") { "?" }
-                            val catPlaceholders = customFeed.categoryIds.joinToString(",") { "?" }
+                            val branchPlaceholders = customFeed.branchIds.joinToString(",") { "?" }
                             customFeed.subscriptionIds.forEach { args.add(it) }
-                            customFeed.categoryIds.forEach { args.add(it) }
+                            customFeed.branchIds.forEach { args.add(it) }
                             """
                             (
                                 s.id IN ($subPlaceholders)
                                 OR EXISTS (
-                                    SELECT 1 FROM subscription_category_cross_ref sc
-                                    WHERE sc.subscriptionId = s.id AND sc.categoryId IN ($catPlaceholders)
+                                    SELECT 1 FROM subscription_branch_cross_ref sb
+                                    WHERE sb.subscriptionId = s.id AND sb.branchId IN ($branchPlaceholders)
                                 )
                             )
                             """.trimIndent()
@@ -125,13 +236,13 @@ object FeedQueryBuilder {
                             customFeed.subscriptionIds.forEach { args.add(it) }
                             "s.id IN ($subPlaceholders)"
                         }
-                        hasCats -> {
-                            val catPlaceholders = customFeed.categoryIds.joinToString(",") { "?" }
-                            customFeed.categoryIds.forEach { args.add(it) }
+                        hasBranches -> {
+                            val branchPlaceholders = customFeed.branchIds.joinToString(",") { "?" }
+                            customFeed.branchIds.forEach { args.add(it) }
                             """
                             EXISTS (
-                                SELECT 1 FROM subscription_category_cross_ref sc
-                                WHERE sc.subscriptionId = s.id AND sc.categoryId IN ($catPlaceholders)
+                                SELECT 1 FROM subscription_branch_cross_ref sb
+                                WHERE sb.subscriptionId = s.id AND sb.branchId IN ($branchPlaceholders)
                             )
                             """.trimIndent()
                         }
@@ -152,13 +263,13 @@ object FeedQueryBuilder {
 
     private fun buildFeedOrderClause(sortOrder: FeedSortOrder): String {
         return when (sortOrder) {
-            FeedSortOrder.NEWEST_FIRST ->
+            FeedSortOrder.NEW ->
                 "ORDER BY (a.publishedAt IS NULL) ASC, a.publishedAt DESC, a.fetchedAt DESC, a.id ASC"
             FeedSortOrder.OLDEST_FIRST ->
                 "ORDER BY (a.publishedAt IS NULL) ASC, a.publishedAt ASC, a.fetchedAt ASC, a.id ASC"
             FeedSortOrder.RECENTLY_UPDATED ->
                 "ORDER BY (a.updatedAt IS NULL AND a.publishedAt IS NULL) ASC, MAX(COALESCE(a.updatedAt, 0), COALESCE(a.publishedAt, 0)) DESC, a.fetchedAt DESC, a.id ASC"
-            FeedSortOrder.POPULAR ->
+            FeedSortOrder.HOT ->
                 "ORDER BY COALESCE(a.engagementScore, -1) DESC, (a.publishedAt IS NULL) ASC, a.publishedAt DESC, a.fetchedAt DESC, a.id ASC"
         }
     }
@@ -254,18 +365,20 @@ object FeedQueryBuilder {
                 OR EXISTS (
                     SELECT 1 FROM article_subscriptions asub
                     INNER JOIN subscriptions s ON s.id = asub.subscriptionId
-                    LEFT JOIN subscription_category_cross_ref sc ON sc.subscriptionId = s.id
-                    LEFT JOIN categories c ON c.id = sc.categoryId
+                    LEFT JOIN subscription_branch_cross_ref sb ON sb.subscriptionId = s.id
+                    LEFT JOIN branches b ON b.id = sb.branchId
                     WHERE asub.articleId = a.id AND (
                         s.title LIKE ? ESCAPE '\'
                         OR COALESCE(s.customTitle, '') LIKE ? ESCAPE '\'
-                        OR COALESCE(c.name, '') LIKE ? ESCAPE '\'
+                        OR COALESCE(b.name, '') LIKE ? ESCAPE '\'
+                        OR COALESCE(b.slug, '') LIKE ? ESCAPE '\'
+                        OR ('//' || COALESCE(b.slug, '')) LIKE ? ESCAPE '\'
                     )
                 )
             )
             """.trimIndent()
         )
-        repeat(8) { args.add(pattern) }
+        repeat(10) { args.add(pattern) }
 
         return "WHERE " + clauses.joinToString(" AND ")
     }

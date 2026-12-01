@@ -6,17 +6,18 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.model.BranchNameUtils
 
 @Database(
     entities = [
-        CategoryEntity::class,
+        BranchEntity::class,
         SubscriptionEntity::class,
-        SubscriptionCategoryCrossRef::class,
+        SubscriptionBranchCrossRef::class,
         CustomFeedEntity::class,
         ArticleEntity::class,
         ArticleSubscriptionEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class PulseDatabase : RoomDatabase() {
@@ -26,21 +27,8 @@ abstract class PulseDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: PulseDatabase? = null
 
-        /**
-         * Deliberate v1 -> v2 migration:
-         * - Preserves existing article rows, bookmarks, reading history, read/unread states,
-         *   and existing publication/update timestamps verbatim (since v1 did not track whether
-         *   a timestamp was synthesized vs parsed, we avoid falsely nullifying genuinely fresh items).
-         * - Deduplicates any rare concurrent-sync v1 duplicate canonicalKey entries by merging
-         *   read/bookmark/history states onto a single canonical article and preserving all
-         *   subscription links in the new article_subscriptions junction table.
-         * - Changes articles.subscriptionId FK to ON DELETE SET NULL and adds sourceNameSnapshot
-         *   so deleting one subscription preserves articles shared with other subscriptions or
-         *   retained in Saved/History.
-         */
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // 1. Identify canonical winner per canonicalKey and merge user states
                 db.execSQL(
                     """
                     CREATE TEMP TABLE _v1_canonical_winners AS
@@ -62,7 +50,6 @@ abstract class PulseDatabase : RoomDatabase() {
                     """.trimIndent()
                 )
 
-                // 2. Capture all (winnerId, subscriptionId) links before rebuilding articles
                 db.execSQL(
                     """
                     CREATE TEMP TABLE _v1_article_links AS
@@ -77,7 +64,6 @@ abstract class PulseDatabase : RoomDatabase() {
                     """.trimIndent()
                 )
 
-                // 3. Rebuild articles table with nullable publishedAt/updatedAt, sourceNameSnapshot, and SET NULL FK
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS `articles_new` (
@@ -144,7 +130,6 @@ abstract class PulseDatabase : RoomDatabase() {
                 db.execSQL("DROP TABLE `articles`")
                 db.execSQL("ALTER TABLE `articles_new` RENAME TO `articles`")
 
-                // 4. Recreate indexes matching Room @Entity indices exactly
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_subscriptionId` ON `articles` (`subscriptionId`)")
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_articles_canonicalKey` ON `articles` (`canonicalKey`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_publishedAt` ON `articles` (`publishedAt`)")
@@ -155,7 +140,6 @@ abstract class PulseDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_lastOpenedAt` ON `articles` (`lastOpenedAt`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_articles_engagementScore` ON `articles` (`engagementScore`)")
 
-                // 5. Create article_subscriptions junction table and populate existing links
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS `article_subscriptions` (
@@ -187,6 +171,113 @@ abstract class PulseDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Deliberate v2 -> v3 migration:
+         * - Evolves existing `categories` into user-defined `branches` with normalized //slug handles
+         *   (e.g., "Technology" -> `technology`, "World News" -> `worldnews`,
+         *   "Australian News" -> `australia`, "Science & Space" -> `science`) while preserving IDs.
+         * - Migrates `subscription_category_cross_ref` -> `subscription_branch_cross_ref`.
+         * - Evolves `custom_feeds.categoryIdsCsv` -> `branchIdsCsv`.
+         * - Leaves `subscriptions`, `articles`, `article_subscriptions`, bookmarks, reading history,
+         *   and read/unread states completely intact.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `branches` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `sortOrder` INTEGER NOT NULL,
+                        `isDefault` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_branches_slug` ON `branches` (`slug`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_branches_name` ON `branches` (`name`)")
+
+                val usedSlugs = mutableSetOf<String>()
+                db.query(
+                    "SELECT id, name, sortOrder, isDefault, createdAt FROM categories ORDER BY sortOrder ASC, id ASC"
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+                        val name = cursor.getString(1)
+                        val sortOrder = cursor.getInt(2)
+                        val isDefault = cursor.getInt(3)
+                        val createdAt = cursor.getLong(4)
+
+                        var baseSlug = BranchNameUtils.normalizeSlug(name)
+                        if (baseSlug.isEmpty() || BranchNameUtils.isReservedSlug(baseSlug)) {
+                            baseSlug = "branch$id"
+                        }
+                        var candidateSlug = baseSlug
+                        var suffix = 2
+                        while (!usedSlugs.add(candidateSlug.lowercase())) {
+                            candidateSlug = "${baseSlug}_$suffix"
+                            suffix++
+                        }
+
+                        db.execSQL(
+                            "INSERT INTO `branches` (`id`, `slug`, `name`, `sortOrder`, `isDefault`, `createdAt`) VALUES (?, ?, ?, ?, ?, ?)",
+                            arrayOf<Any>(id, candidateSlug, name, sortOrder, isDefault, createdAt)
+                        )
+                    }
+                }
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `subscription_branch_cross_ref` (
+                        `subscriptionId` INTEGER NOT NULL,
+                        `branchId` INTEGER NOT NULL,
+                        PRIMARY KEY(`subscriptionId`, `branchId`),
+                        FOREIGN KEY(`subscriptionId`) REFERENCES `subscriptions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`branchId`) REFERENCES `branches`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_subscription_branch_cross_ref_subscriptionId` ON `subscription_branch_cross_ref` (`subscriptionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_subscription_branch_cross_ref_branchId` ON `subscription_branch_cross_ref` (`branchId`)")
+
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `subscription_branch_cross_ref` (`subscriptionId`, `branchId`)
+                    SELECT sc.`subscriptionId`, sc.`categoryId`
+                    FROM `subscription_category_cross_ref` sc
+                    INNER JOIN `subscriptions` s ON s.`id` = sc.`subscriptionId`
+                    INNER JOIN `branches` b ON b.`id` = sc.`categoryId`
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custom_feeds_new` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `branchIdsCsv` TEXT NOT NULL,
+                        `subscriptionIdsCsv` TEXT NOT NULL,
+                        `unreadOnly` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `custom_feeds_new` (`id`, `name`, `branchIdsCsv`, `subscriptionIdsCsv`, `unreadOnly`, `createdAt`)
+                    SELECT `id`, `name`, `categoryIdsCsv`, `subscriptionIdsCsv`, `unreadOnly`, `createdAt`
+                    FROM `custom_feeds`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `custom_feeds`")
+                db.execSQL("ALTER TABLE `custom_feeds_new` RENAME TO `custom_feeds`")
+
+                db.execSQL("DROP TABLE IF EXISTS `subscription_category_cross_ref`")
+                db.execSQL("DROP TABLE IF EXISTS `categories`")
+            }
+        }
+
         fun getInstance(context: Context): PulseDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -194,7 +285,7 @@ abstract class PulseDatabase : RoomDatabase() {
                     PulseDatabase::class.java,
                     "pulse_reader.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

@@ -9,11 +9,15 @@ import androidx.room.PrimaryKey
 import androidx.room.Relation
 
 @Entity(
-    tableName = "categories",
-    indices = [Index(value = ["name"], unique = true)]
+    tableName = "branches",
+    indices = [
+        Index(value = ["slug"], unique = true),
+        Index(value = ["name"], unique = true)
+    ]
 )
-data class CategoryEntity(
+data class BranchEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val slug: String,
     val name: String,
     val sortOrder: Int = 0,
     val isDefault: Boolean = false,
@@ -41,8 +45,8 @@ data class SubscriptionEntity(
 )
 
 @Entity(
-    tableName = "subscription_category_cross_ref",
-    primaryKeys = ["subscriptionId", "categoryId"],
+    tableName = "subscription_branch_cross_ref",
+    primaryKeys = ["subscriptionId", "branchId"],
     foreignKeys = [
         ForeignKey(
             entity = SubscriptionEntity::class,
@@ -51,41 +55,41 @@ data class SubscriptionEntity(
             onDelete = ForeignKey.CASCADE
         ),
         ForeignKey(
-            entity = CategoryEntity::class,
+            entity = BranchEntity::class,
             parentColumns = ["id"],
-            childColumns = ["categoryId"],
+            childColumns = ["branchId"],
             onDelete = ForeignKey.CASCADE
         )
     ],
     indices = [
         Index(value = ["subscriptionId"]),
-        Index(value = ["categoryId"])
+        Index(value = ["branchId"])
     ]
 )
-data class SubscriptionCategoryCrossRef(
+data class SubscriptionBranchCrossRef(
     val subscriptionId: Long,
-    val categoryId: Long
+    val branchId: Long
 )
 
-data class SubscriptionWithCategories(
+data class SubscriptionWithBranches(
     @Embedded val subscription: SubscriptionEntity,
     @Relation(
         parentColumn = "id",
         entityColumn = "id",
         associateBy = Junction(
-            value = SubscriptionCategoryCrossRef::class,
+            value = SubscriptionBranchCrossRef::class,
             parentColumn = "subscriptionId",
-            entityColumn = "categoryId"
+            entityColumn = "branchId"
         )
     )
-    val categories: List<CategoryEntity>
+    val branches: List<BranchEntity>
 )
 
 @Entity(tableName = "custom_feeds")
 data class CustomFeedEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val name: String,
-    val categoryIdsCsv: String = "",
+    val branchIdsCsv: String = "",
     val subscriptionIdsCsv: String = "",
     val unreadOnly: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
@@ -184,7 +188,7 @@ data class SubscriptionUnreadCount(
     val unreadCount: Int
 )
 
-data class CategoryUnreadCount(
-    val categoryId: Long,
+data class BranchUnreadCount(
+    val branchId: Long,
     val unreadCount: Int
 )

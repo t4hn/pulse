@@ -31,7 +31,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.model.CategoryInfo
+import com.example.model.BranchInfo
+import com.example.model.BranchNameUtils
 import com.example.model.DiscoveredFeedPreview
 import com.example.model.SubscriptionInfo
 
@@ -78,52 +79,55 @@ fun TextInputDialog(
 }
 
 @Composable
-fun AssignCategoriesDialog(
+fun BranchInputDialog(
     title: String,
-    categories: List<CategoryInfo>,
-    initialSelectedIds: List<Long>,
+    initialValue: String = "",
+    confirmLabel: String = "Save",
     onDismiss: () -> Unit,
-    onConfirm: (List<Long>) -> Unit
+    onConfirm: (String) -> Unit
 ) {
-    val selected = remember { mutableStateListOf<Long>().apply { addAll(initialSelectedIds) } }
+    var value by remember { mutableStateOf(initialValue) }
+    val normalizedSlug = BranchNameUtils.normalizeSlug(value)
+    val isReserved = BranchNameUtils.isReservedSlug(normalizedSlug)
+    val isValid = BranchNameUtils.cleanDisplayName(value).isNotBlank() &&
+        normalizedSlug.isNotBlank() &&
+        !isReserved
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, style = MaterialTheme.typography.titleLarge) },
         text = {
-            LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-                items(categories, key = { it.id }) { category ->
-                    val checked = category.id in selected
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                if (checked) selected.remove(category.id) else selected.add(category.id)
-                            }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = checked,
-                            onCheckedChange = {
-                                if (it) selected.add(category.id) else selected.remove(category.id)
-                            }
-                        )
-                        Text(
-                            text = category.name,
-                            style = MaterialTheme.typography.bodyLarge,
-                            modifier = Modifier.padding(start = 8.dp)
-                        )
-                    }
+            Column(modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    label = { Text("Branch name (e.g. //technology)") },
+                    singleLine = true,
+                    isError = value.isNotBlank() && !isValid,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("branch_name_input")
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                val helperText = when {
+                    isReserved -> "//all is reserved for the network front page"
+                    normalizedSlug.isNotBlank() -> "Address: //$normalizedSlug"
+                    else -> "Enter letters or numbers for your //branch handle"
                 }
+                Text(
+                    text = helperText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isReserved) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                )
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(selected.toList()) },
-                modifier = Modifier.testTag("assign_categories_confirm")
+                onClick = { onConfirm(value) },
+                enabled = isValid,
+                modifier = Modifier.testTag("branch_dialog_confirm")
             ) {
-                Text("Apply")
+                Text(confirmLabel)
             }
         },
         dismissButton = {
@@ -135,20 +139,127 @@ fun AssignCategoriesDialog(
 }
 
 @Composable
+fun AssignBranchesDialog(
+    title: String,
+    branches: List<BranchInfo>,
+    initialSelectedIds: List<Long>,
+    onDismiss: () -> Unit,
+    onConfirm: (List<Long>) -> Unit,
+    onCreateBranch: ((String) -> Unit)? = null
+) {
+    val selected = remember(branches, initialSelectedIds) {
+        mutableStateListOf<Long>().apply { addAll(initialSelectedIds) }
+    }
+    var showInlineCreate by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(title, style = MaterialTheme.typography.titleLarge)
+                if (onCreateBranch != null) {
+                    TextButton(
+                        onClick = { showInlineCreate = true },
+                        modifier = Modifier.testTag("assign_branches_new_branch")
+                    ) {
+                        Text("+ //branch")
+                    }
+                }
+            }
+        },
+        text = {
+            if (branches.isEmpty()) {
+                Text(
+                    text = "No branches yet. Create one to organize this source.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                    items(branches, key = { it.id }) { branch ->
+                        val checked = branch.id in selected
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    if (checked) selected.remove(branch.id) else selected.add(branch.id)
+                                }
+                                .padding(vertical = 4.dp)
+                                .testTag("assign_branch_row_${branch.slug}"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = {
+                                    if (it) selected.add(branch.id) else selected.remove(branch.id)
+                                }
+                            )
+                            Column(modifier = Modifier.padding(start = 8.dp)) {
+                                Text(
+                                    text = branch.handle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                if (!branch.name.equals(branch.slug, ignoreCase = true)) {
+                                    Text(
+                                        text = branch.name,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(selected.toList()) },
+                modifier = Modifier.testTag("assign_branches_confirm")
+            ) {
+                Text("Apply")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+
+    if (showInlineCreate && onCreateBranch != null) {
+        BranchInputDialog(
+            title = "Create //branch",
+            confirmLabel = "Create",
+            onDismiss = { showInlineCreate = false },
+            onConfirm = { newName ->
+                onCreateBranch(newName)
+                showInlineCreate = false
+            }
+        )
+    }
+}
+
+@Composable
 fun CreateCustomFeedDialog(
-    categories: List<CategoryInfo>,
+    branches: List<BranchInfo>,
     subscriptions: List<SubscriptionInfo>,
     onDismiss: () -> Unit,
-    onCreate: (name: String, categoryIds: List<Long>, subscriptionIds: List<Long>, unreadOnly: Boolean) -> Unit
+    onCreate: (name: String, branchIds: List<Long>, subscriptionIds: List<Long>, unreadOnly: Boolean) -> Unit
 ) {
     var name by remember { mutableStateOf("") }
     var unreadOnly by remember { mutableStateOf(false) }
-    val selectedCategories = remember { mutableStateListOf<Long>() }
+    val selectedBranches = remember { mutableStateListOf<Long>() }
     val selectedSubscriptions = remember { mutableStateListOf<Long>() }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Create Custom Feed", style = MaterialTheme.typography.titleLarge) },
+        title = { Text("Create Custom View", style = MaterialTheme.typography.titleLarge) },
         text = {
             LazyColumn(
                 modifier = Modifier
@@ -159,7 +270,7 @@ fun CreateCustomFeedDialog(
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },
-                        label = { Text("Custom feed name") },
+                        label = { Text("Custom view name") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -176,28 +287,28 @@ fun CreateCustomFeedDialog(
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Include Categories",
+                        text = "Include //branches",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
-                items(categories, key = { "cat_${it.id}" }) { cat ->
-                    val checked = cat.id in selectedCategories
+                items(branches, key = { "branch_${it.id}" }) { branch ->
+                    val checked = branch.id in selectedBranches
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                if (checked) selectedCategories.remove(cat.id) else selectedCategories.add(cat.id)
+                                if (checked) selectedBranches.remove(branch.id) else selectedBranches.add(branch.id)
                             },
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Checkbox(
                             checked = checked,
                             onCheckedChange = {
-                                if (it) selectedCategories.add(cat.id) else selectedCategories.remove(cat.id)
+                                if (it) selectedBranches.add(branch.id) else selectedBranches.remove(branch.id)
                             }
                         )
-                        Text(cat.name, style = MaterialTheme.typography.bodyMedium)
+                        Text(branch.handle, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
                 item {
@@ -241,12 +352,12 @@ fun CreateCustomFeedDialog(
                 onClick = {
                     onCreate(
                         name.trim(),
-                        selectedCategories.toList(),
+                        selectedBranches.toList(),
                         selectedSubscriptions.toList(),
                         unreadOnly
                     )
                 },
-                enabled = name.isNotBlank() && (selectedCategories.isNotEmpty() || selectedSubscriptions.isNotEmpty()),
+                enabled = name.isNotBlank() && (selectedBranches.isNotEmpty() || selectedSubscriptions.isNotEmpty()),
                 modifier = Modifier.testTag("create_custom_feed_confirm")
             ) {
                 Text("Create")
@@ -263,18 +374,27 @@ fun CreateCustomFeedDialog(
 @Composable
 fun FeedPreviewDialog(
     preview: DiscoveredFeedPreview,
-    categories: List<CategoryInfo>,
+    branches: List<BranchInfo>,
+    preferredBranchIds: List<Long> = emptyList(),
     isAlreadySubscribed: Boolean,
     isSubscribing: Boolean,
     onDismiss: () -> Unit,
-    onSubscribe: (List<Long>) -> Unit
+    onSubscribe: (List<Long>) -> Unit,
+    onCreateBranch: ((String) -> Unit)? = null
 ) {
-    val defaultCatId = categories.firstOrNull { it.name == "General" }?.id ?: categories.firstOrNull()?.id
-    val selectedCategoryIds = remember {
+    val defaultBranchId = preferredBranchIds.firstOrNull()
+        ?: branches.firstOrNull { it.slug == "general" }?.id
+        ?: branches.firstOrNull()?.id
+    val selectedBranchIds = remember(preview.feedUrl, preferredBranchIds) {
         mutableStateListOf<Long>().apply {
-            if (defaultCatId != null) add(defaultCatId)
+            if (preferredBranchIds.isNotEmpty()) {
+                addAll(preferredBranchIds)
+            } else if (defaultBranchId != null) {
+                add(defaultBranchId)
+            }
         }
     }
+    var showCreateBranchDialog by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -307,30 +427,41 @@ fun FeedPreviewDialog(
                     }
                 }
                 item {
-                    Text(
-                        text = "Assign Categories",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Assign //branches",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (onCreateBranch != null) {
+                            TextButton(onClick = { showCreateBranchDialog = true }) {
+                                Text("+ New")
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(4.dp))
                 }
-                items(categories, key = { "preview_cat_${it.id}" }) { cat ->
-                    val checked = cat.id in selectedCategoryIds
+                items(branches, key = { "preview_branch_${it.id}" }) { branch ->
+                    val checked = branch.id in selectedBranchIds
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                if (checked) selectedCategoryIds.remove(cat.id) else selectedCategoryIds.add(cat.id)
+                                if (checked) selectedBranchIds.remove(branch.id) else selectedBranchIds.add(branch.id)
                             },
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Checkbox(
                             checked = checked,
                             onCheckedChange = {
-                                if (it) selectedCategoryIds.add(cat.id) else selectedCategoryIds.remove(cat.id)
+                                if (it) selectedBranchIds.add(branch.id) else selectedBranchIds.remove(branch.id)
                             }
                         )
-                        Text(cat.name, style = MaterialTheme.typography.bodyMedium)
+                        Text(branch.handle, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
                 item {
@@ -363,14 +494,14 @@ fun FeedPreviewDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onSubscribe(selectedCategoryIds.toList()) },
-                enabled = !isAlreadySubscribed && !isSubscribing,
+                onClick = { onSubscribe(selectedBranchIds.toList()) },
+                enabled = !isSubscribing && (!isAlreadySubscribed || selectedBranchIds.isNotEmpty()),
                 modifier = Modifier.testTag("preview_subscribe_button")
             ) {
                 Text(
                     when {
                         isSubscribing -> "Adding…"
-                        isAlreadySubscribed -> "Subscribed"
+                        isAlreadySubscribed -> "Add to Branches"
                         else -> "Subscribe"
                     }
                 )
@@ -382,4 +513,16 @@ fun FeedPreviewDialog(
             }
         }
     )
+
+    if (showCreateBranchDialog && onCreateBranch != null) {
+        BranchInputDialog(
+            title = "Create //branch",
+            confirmLabel = "Create",
+            onDismiss = { showCreateBranchDialog = false },
+            onConfirm = { newName ->
+                onCreateBranch(newName)
+                showCreateBranchDialog = false
+            }
+        )
+    }
 }

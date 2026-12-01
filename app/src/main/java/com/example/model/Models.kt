@@ -7,10 +7,10 @@ enum class FeedDensity(val label: String, val description: String) {
 }
 
 enum class FeedSortOrder(val label: String) {
-    NEWEST_FIRST("Newest first"),
-    OLDEST_FIRST("Oldest first"),
+    HOT("Hot"),
+    NEW("New"),
     RECENTLY_UPDATED("Recently updated"),
-    POPULAR("Popular")
+    OLDEST_FIRST("Oldest first")
 }
 
 enum class SavedSortOrder(val label: String) {
@@ -27,7 +27,7 @@ enum class ThemeMode(val label: String) {
 }
 
 enum class LandingDestination(val label: String) {
-    FEED("Home Feed"),
+    FEED("//all Front Page"),
     DISCOVER("Discover"),
     SAVED("Saved"),
     HISTORY("History")
@@ -46,17 +46,62 @@ enum class DateRangeFilter(val label: String, val windowMillis: Long?) {
     THIS_MONTH("Past 30d", 30L * 24 * 60 * 60 * 1000)
 }
 
+object BranchNameUtils {
+    private val legacySlugAliases = mapOf(
+        "science & space" to "science",
+        "science and space" to "science",
+        "australian news" to "australia"
+    )
+
+    fun cleanDisplayName(rawInput: String): String {
+        return rawInput.trim().trimStart('/').trim()
+    }
+
+    fun normalizeSlug(rawInput: String): String {
+        val cleaned = cleanDisplayName(rawInput).lowercase()
+        legacySlugAliases[cleaned]?.let { return it }
+
+        val sb = StringBuilder(cleaned.length)
+        for (ch in cleaned) {
+            when {
+                ch in 'a'..'z' || ch in '0'..'9' -> sb.append(ch)
+                ch == '-' || ch == '_' -> sb.append(ch)
+                // Collapse whitespace and punctuation (e.g., "World News" -> "worldnews")
+            }
+        }
+        return sb.toString()
+            .replace(Regex("[-_]{2,}"), "-")
+            .trim('-', '_')
+    }
+
+    fun formatHandle(slug: String): String {
+        val clean = normalizeSlug(slug)
+        return if (clean.isEmpty()) "//" else "//$clean"
+    }
+
+    fun isReservedSlug(slug: String): Boolean {
+        return normalizeSlug(slug) == "all"
+    }
+}
+
 sealed interface FeedScope {
     data object All : FeedScope
     data object UnreadOnly : FeedScope
-    data class Category(val categoryId: Long, val categoryName: String) : FeedScope
+    data class Branch(
+        val branchId: Long,
+        val branchSlug: String,
+        val branchName: String
+    ) : FeedScope {
+        val handle: String
+            get() = "//$branchSlug"
+    }
     data class Subscription(val subscriptionId: Long, val title: String) : FeedScope
     data class CustomFeed(val customFeedId: Long, val name: String) : FeedScope
 }
 
 data class UserPreferences(
     val feedDensity: FeedDensity = FeedDensity.COMPACT,
-    val defaultSortOrder: FeedSortOrder = FeedSortOrder.NEWEST_FIRST,
+    val defaultSortOrder: FeedSortOrder = FeedSortOrder.HOT,
     val showThumbnails: Boolean = true,
     val showDescriptions: Boolean = true,
     val showTimestamps: Boolean = true,
@@ -67,14 +112,18 @@ data class UserPreferences(
     val backgroundRefreshHours: Int = 4
 )
 
-data class CategoryInfo(
+data class BranchInfo(
     val id: Long,
+    val slug: String,
     val name: String,
     val sortOrder: Int,
     val isDefault: Boolean,
     val subscriptionCount: Int = 0,
     val unreadCount: Int = 0
-)
+) {
+    val handle: String
+        get() = "//$slug"
+}
 
 data class SubscriptionInfo(
     val id: Long,
@@ -88,7 +137,7 @@ data class SubscriptionInfo(
     val lastSuccessfulSyncAt: Long?,
     val lastError: String?,
     val unreadCount: Int,
-    val categories: List<CategoryInfo>
+    val branches: List<BranchInfo>
 ) {
     val displayTitle: String
         get() = customTitle?.takeIf { it.isNotBlank() } ?: title
@@ -97,7 +146,7 @@ data class SubscriptionInfo(
 data class CustomFeedInfo(
     val id: Long,
     val name: String,
-    val categoryIds: List<Long>,
+    val branchIds: List<Long>,
     val subscriptionIds: List<Long>,
     val unreadOnly: Boolean
 )
@@ -105,16 +154,18 @@ data class CustomFeedInfo(
 data class ArticleSourceInfo(
     val subscriptionId: Long,
     val title: String,
-    val categoryIds: List<Long>,
-    val primaryCategoryName: String?
+    val branchIds: List<Long>,
+    val branchHandles: List<String>,
+    val primaryBranchHandle: String?
 )
 
 data class ArticleItem(
     val id: String,
     val subscriptionId: Long,
     val sourceName: String,
-    val primaryCategoryName: String?,
-    val categoryIds: List<Long>,
+    val primaryBranchHandle: String?,
+    val branchHandles: List<String> = emptyList(),
+    val branchIds: List<Long> = emptyList(),
     val sources: List<ArticleSourceInfo> = emptyList(),
     val title: String,
     val url: String,
@@ -136,10 +187,16 @@ data class SuggestedFeed(
     val title: String,
     val feedUrl: String,
     val siteUrl: String,
-    val categoryName: String,
+    val branchName: String,
     val description: String,
     val starterDefault: Boolean = false
-)
+) {
+    val branchSlug: String
+        get() = BranchNameUtils.normalizeSlug(branchName)
+
+    val branchHandle: String
+        get() = "//$branchSlug"
+}
 
 data class ParsedArticle(
     val guid: String?,

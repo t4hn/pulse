@@ -13,33 +13,39 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface PulseDao {
 
-    // Categories
-    @Query("SELECT * FROM categories ORDER BY sortOrder ASC, name ASC")
-    fun observeCategories(): Flow<List<CategoryEntity>>
+    // Branches
+    @Query("SELECT * FROM branches ORDER BY sortOrder ASC, slug ASC")
+    fun observeBranches(): Flow<List<BranchEntity>>
 
-    @Query("SELECT * FROM categories ORDER BY sortOrder ASC, name ASC")
-    suspend fun getCategoriesOnce(): List<CategoryEntity>
+    @Query("SELECT * FROM branches ORDER BY sortOrder ASC, slug ASC")
+    suspend fun getBranchesOnce(): List<BranchEntity>
 
-    @Query("SELECT * FROM categories WHERE LOWER(name) = LOWER(:name) LIMIT 1")
-    suspend fun getCategoryByName(name: String): CategoryEntity?
+    @Query("SELECT * FROM branches WHERE id = :branchId LIMIT 1")
+    suspend fun getBranchById(branchId: Long): BranchEntity?
+
+    @Query("SELECT * FROM branches WHERE LOWER(slug) = LOWER(:slug) LIMIT 1")
+    suspend fun getBranchBySlug(slug: String): BranchEntity?
+
+    @Query("SELECT * FROM branches WHERE LOWER(name) = LOWER(:name) LIMIT 1")
+    suspend fun getBranchByName(name: String): BranchEntity?
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertCategory(category: CategoryEntity): Long
+    suspend fun insertBranch(branch: BranchEntity): Long
 
-    @Query("UPDATE categories SET name = :newName WHERE id = :categoryId")
-    suspend fun renameCategory(categoryId: Long, newName: String)
+    @Query("UPDATE branches SET slug = :newSlug, name = :newName WHERE id = :branchId")
+    suspend fun updateBranch(branchId: Long, newSlug: String, newName: String)
 
-    @Query("DELETE FROM categories WHERE id = :categoryId")
-    suspend fun deleteCategory(categoryId: Long)
+    @Query("DELETE FROM branches WHERE id = :branchId")
+    suspend fun deleteBranch(branchId: Long)
 
     // Subscriptions
     @Transaction
     @Query("SELECT * FROM subscriptions ORDER BY COALESCE(customTitle, title) ASC")
-    fun observeSubscriptionsWithCategories(): Flow<List<SubscriptionWithCategories>>
+    fun observeSubscriptionsWithBranches(): Flow<List<SubscriptionWithBranches>>
 
     @Transaction
     @Query("SELECT * FROM subscriptions WHERE id = :subscriptionId")
-    fun observeSubscriptionWithCategories(subscriptionId: Long): Flow<SubscriptionWithCategories?>
+    fun observeSubscriptionWithBranches(subscriptionId: Long): Flow<SubscriptionWithBranches?>
 
     @Query("SELECT * FROM subscriptions")
     suspend fun getSubscriptionsOnce(): List<SubscriptionEntity>
@@ -77,19 +83,37 @@ interface PulseDao {
     @Query("DELETE FROM subscriptions WHERE id = :subscriptionId")
     suspend fun deleteSubscription(subscriptionId: Long)
 
-    // Cross-refs
+    // Many-to-many branch <-> subscription cross-refs
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertCrossRefs(refs: List<SubscriptionCategoryCrossRef>)
+    suspend fun insertBranchCrossRefs(refs: List<SubscriptionBranchCrossRef>)
 
-    @Query("DELETE FROM subscription_category_cross_ref WHERE subscriptionId = :subscriptionId")
-    suspend fun clearCategoriesForSubscription(subscriptionId: Long)
+    @Query("DELETE FROM subscription_branch_cross_ref WHERE subscriptionId = :subscriptionId")
+    suspend fun clearBranchesForSubscription(subscriptionId: Long)
+
+    @Query("DELETE FROM subscription_branch_cross_ref WHERE subscriptionId = :subscriptionId AND branchId = :branchId")
+    suspend fun removeSubscriptionFromBranch(subscriptionId: Long, branchId: Long)
+
+    @Query("SELECT branchId FROM subscription_branch_cross_ref WHERE subscriptionId = :subscriptionId")
+    suspend fun getBranchIdsForSubscriptionOnce(subscriptionId: Long): List<Long>
+
+    @Query("SELECT subscriptionId FROM subscription_branch_cross_ref WHERE branchId = :branchId")
+    suspend fun getSubscriptionIdsForBranchOnce(branchId: Long): List<Long>
 
     @Transaction
-    suspend fun setCategoriesForSubscription(subscriptionId: Long, categoryIds: List<Long>) {
-        clearCategoriesForSubscription(subscriptionId)
-        if (categoryIds.isNotEmpty()) {
-            insertCrossRefs(categoryIds.distinct().map {
-                SubscriptionCategoryCrossRef(subscriptionId = subscriptionId, categoryId = it)
+    suspend fun setBranchesForSubscription(subscriptionId: Long, branchIds: List<Long>) {
+        clearBranchesForSubscription(subscriptionId)
+        if (branchIds.isNotEmpty()) {
+            insertBranchCrossRefs(branchIds.distinct().map {
+                SubscriptionBranchCrossRef(subscriptionId = subscriptionId, branchId = it)
+            })
+        }
+    }
+
+    @Transaction
+    suspend fun addBranchesToSubscription(subscriptionId: Long, branchIds: List<Long>) {
+        if (branchIds.isNotEmpty()) {
+            insertBranchCrossRefs(branchIds.distinct().map {
+                SubscriptionBranchCrossRef(subscriptionId = subscriptionId, branchId = it)
             })
         }
     }
@@ -118,16 +142,16 @@ interface PulseDao {
 
     @Query(
         """
-        SELECT sc.categoryId AS categoryId, COUNT(DISTINCT a.id) AS unreadCount
-        FROM subscription_category_cross_ref sc
-        INNER JOIN subscriptions s ON s.id = sc.subscriptionId
+        SELECT sb.branchId AS branchId, COUNT(DISTINCT a.id) AS unreadCount
+        FROM subscription_branch_cross_ref sb
+        INNER JOIN subscriptions s ON s.id = sb.subscriptionId
         INNER JOIN article_subscriptions asub ON asub.subscriptionId = s.id
         INNER JOIN articles a ON a.id = asub.articleId
         WHERE s.isPaused = 0 AND a.isRead = 0
-        GROUP BY sc.categoryId
+        GROUP BY sb.branchId
         """
     )
-    fun observeUnreadCountsByCategory(): Flow<List<CategoryUnreadCount>>
+    fun observeUnreadCountsByBranch(): Flow<List<BranchUnreadCount>>
 
     @Query(
         """
@@ -147,8 +171,8 @@ interface PulseDao {
             ArticleEntity::class,
             ArticleSubscriptionEntity::class,
             SubscriptionEntity::class,
-            SubscriptionCategoryCrossRef::class,
-            CategoryEntity::class
+            SubscriptionBranchCrossRef::class,
+            BranchEntity::class
         ]
     )
     fun observeArticlesRaw(query: SupportSQLiteQuery): Flow<List<ArticleWithSources>>
@@ -158,8 +182,8 @@ interface PulseDao {
             ArticleEntity::class,
             ArticleSubscriptionEntity::class,
             SubscriptionEntity::class,
-            SubscriptionCategoryCrossRef::class,
-            CategoryEntity::class
+            SubscriptionBranchCrossRef::class,
+            BranchEntity::class
         ]
     )
     fun observeCountRaw(query: SupportSQLiteQuery): Flow<Int>

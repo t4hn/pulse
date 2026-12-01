@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -46,7 +47,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.model.CategoryInfo
+import com.example.model.BranchInfo
 import com.example.model.CustomFeedInfo
 import com.example.model.FeedDensity
 import com.example.model.FeedSortOrder
@@ -54,14 +55,14 @@ import com.example.model.LandingDestination
 import com.example.model.SubscriptionInfo
 import com.example.model.ThemeMode
 import com.example.model.UserPreferences
+import com.example.ui.components.BranchInputDialog
 import com.example.ui.components.CreateCustomFeedDialog
-import com.example.ui.components.TextInputDialog
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     preferences: UserPreferences,
-    categories: List<CategoryInfo>,
+    branches: List<BranchInfo>,
     subscriptions: List<SubscriptionInfo>,
     customFeeds: List<CustomFeedInfo>,
     isSyncing: Boolean,
@@ -76,12 +77,13 @@ fun SettingsScreen(
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetBackgroundRefreshHours: (Int) -> Unit,
     onSyncNow: () -> Unit,
-    onCreateCategory: (String) -> Unit,
-    onRenameCategory: (Long, String) -> Unit,
-    onDeleteCategory: (Long) -> Unit,
+    onCreateBranch: (String) -> Unit,
+    onRenameBranch: (Long, String) -> Unit,
+    onDeleteBranch: (Long) -> Unit,
     onCreateCustomFeed: (String, List<Long>, List<Long>, Boolean) -> Unit,
     onDeleteCustomFeed: (Long) -> Unit,
     onOpenSubscriptionDetail: (Long) -> Unit,
+    onOpenBranchManager: (Long?) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showDensityPicker by remember { mutableStateOf(false) }
@@ -89,9 +91,9 @@ fun SettingsScreen(
     var showThemePicker by remember { mutableStateOf(false) }
     var showLandingPicker by remember { mutableStateOf(false) }
     var showRefreshIntervalPicker by remember { mutableStateOf(false) }
-    var showCreateCategory by remember { mutableStateOf(false) }
-    var renamingCategory by remember { mutableStateOf<CategoryInfo?>(null) }
-    var deletingCategory by remember { mutableStateOf<CategoryInfo?>(null) }
+    var showCreateBranch by remember { mutableStateOf(false) }
+    var renamingBranch by remember { mutableStateOf<BranchInfo?>(null) }
+    var deletingBranch by remember { mutableStateOf<BranchInfo?>(null) }
     var showCreateCustomFeed by remember { mutableStateOf(false) }
 
     Scaffold(
@@ -106,7 +108,7 @@ fun SettingsScreen(
                         Column {
                             Text("Settings", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = "${subscriptions.size} feeds · ${categories.size} categories",
+                                text = "${subscriptions.size} feeds · ${branches.size} branches",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -233,40 +235,82 @@ fun SettingsScreen(
 
             item {
                 SectionHeaderWithAction(
-                    title = "CATEGORIES (${categories.size})",
-                    actionLabel = "New",
-                    onAction = { showCreateCategory = true },
-                    testTag = "add_category_button"
+                    title = "BRANCH NETWORK (${branches.size})",
+                    actionLabel = "New //branch",
+                    onAction = { showCreateBranch = true },
+                    testTag = "add_branch_button"
                 )
-            }
-
-            items(categories, key = { "cat_${it.id}" }) { cat ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(MaterialTheme.colorScheme.surface)
+                        .clickable { onOpenBranchManager(null) }
+                        .padding(horizontal = 16.dp, vertical = 13.dp)
+                        .testTag("settings_manage_branches"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Filled.Hub,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text("Manage Branches & Sources", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "Create branches, attach or detach sources across //branches",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            }
+
+            items(branches, key = { "branch_${it.id}" }) { branch ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .clickable { onOpenBranchManager(branch.id) }
                         .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(cat.name, style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "${cat.subscriptionCount} source(s) · ${cat.unreadCount} unread",
+                            text = branch.handle,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "${branch.subscriptionCount} source(s) · ${branch.unreadCount} unread",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    IconButton(onClick = { renamingCategory = cat }) {
+                    IconButton(onClick = { renamingBranch = branch }) {
                         Icon(
                             Icons.Filled.Edit,
-                            contentDescription = "Rename ${cat.name}",
+                            contentDescription = "Rename ${branch.handle}",
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                    IconButton(onClick = { deletingCategory = cat }) {
+                    IconButton(onClick = { deletingBranch = branch }) {
                         Icon(
                             Icons.Filled.DeleteOutline,
-                            contentDescription = "Delete ${cat.name}",
+                            contentDescription = "Delete ${branch.handle}",
                             tint = MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(18.dp)
                         )
@@ -277,7 +321,7 @@ fun SettingsScreen(
 
             item {
                 SectionHeaderWithAction(
-                    title = "CUSTOM FEEDS (${customFeeds.size})",
+                    title = "CUSTOM VIEWS (${customFeeds.size})",
                     actionLabel = "New",
                     onAction = { showCreateCustomFeed = true },
                     testTag = "settings_add_custom_feed"
@@ -287,7 +331,7 @@ fun SettingsScreen(
             if (customFeeds.isEmpty()) {
                 item {
                     Text(
-                        text = "No custom feeds created yet. Combine multiple categories or sources into one stream.",
+                        text = "No custom views created yet. Combine multiple //branches or sources into one stream.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
@@ -309,7 +353,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(cf.name, style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = "${cf.categoryIds.size} categories · ${cf.subscriptionIds.size} feeds" +
+                                text = "${cf.branchIds.size} branches · ${cf.subscriptionIds.size} feeds" +
                                     if (cf.unreadOnly) " · Unread only" else "",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -470,47 +514,45 @@ fun SettingsScreen(
         )
     }
 
-    if (showCreateCategory) {
-        TextInputDialog(
-            title = "Create Category",
-            label = "Category name",
+    if (showCreateBranch) {
+        BranchInputDialog(
+            title = "Create //branch",
             confirmLabel = "Create",
-            onDismiss = { showCreateCategory = false },
+            onDismiss = { showCreateBranch = false },
             onConfirm = { name ->
-                onCreateCategory(name)
-                showCreateCategory = false
+                onCreateBranch(name)
+                showCreateBranch = false
             }
         )
     }
 
-    renamingCategory?.let { cat ->
-        TextInputDialog(
-            title = "Rename Category",
-            label = "Category name",
-            initialValue = cat.name,
-            onDismiss = { renamingCategory = null },
+    renamingBranch?.let { branch ->
+        BranchInputDialog(
+            title = "Rename ${branch.handle}",
+            initialValue = branch.name,
+            onDismiss = { renamingBranch = null },
             onConfirm = { newName ->
-                onRenameCategory(cat.id, newName)
-                renamingCategory = null
+                onRenameBranch(branch.id, newName)
+                renamingBranch = null
             }
         )
     }
 
-    deletingCategory?.let { cat ->
+    deletingBranch?.let { branch ->
         AlertDialog(
-            onDismissRequest = { deletingCategory = null },
-            title = { Text("Delete \"${cat.name}\"?") },
-            text = { Text("Subscriptions in this category will remain subscribed.") },
+            onDismissRequest = { deletingBranch = null },
+            title = { Text("Delete ${branch.handle}?") },
+            text = { Text("Sources in this branch will remain subscribed globally.") },
             confirmButton = {
                 TextButton(onClick = {
-                    onDeleteCategory(cat.id)
-                    deletingCategory = null
+                    onDeleteBranch(branch.id)
+                    deletingBranch = null
                 }) {
                     Text("Delete", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deletingCategory = null }) {
+                TextButton(onClick = { deletingBranch = null }) {
                     Text("Cancel")
                 }
             }
@@ -519,11 +561,11 @@ fun SettingsScreen(
 
     if (showCreateCustomFeed) {
         CreateCustomFeedDialog(
-            categories = categories,
+            branches = branches,
             subscriptions = subscriptions,
             onDismiss = { showCreateCustomFeed = false },
-            onCreate = { name, catIds, subIds, unreadOnly ->
-                onCreateCustomFeed(name, catIds, subIds, unreadOnly)
+            onCreate = { name, branchIds, subIds, unreadOnly ->
+                onCreateCustomFeed(name, branchIds, subIds, unreadOnly)
                 showCreateCustomFeed = false
             }
         )

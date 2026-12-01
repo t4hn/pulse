@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.PulseApplication
+import com.example.model.BranchNameUtils
 import com.example.model.DiscoveredFeedPreview
 import com.example.model.SuggestedFeed
 import com.example.model.SuggestedFeedsCatalog
@@ -11,7 +12,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -19,10 +19,11 @@ import kotlinx.coroutines.launch
 data class DiscoverUiState(
     val urlOrQuery: String = "",
     val directorySearch: String = "",
-    val selectedCategoryFilter: String? = null,
+    val selectedBranchFilter: String? = null,
     val isDiscovering: Boolean = false,
     val discoveredFeeds: List<DiscoveredFeedPreview> = emptyList(),
     val activePreview: DiscoveredFeedPreview? = null,
+    val preferredBranchIdsForPreview: List<Long> = emptyList(),
     val discoveryError: String? = null,
     val subscribingUrl: String? = null,
     val message: String? = null
@@ -43,18 +44,20 @@ class DiscoverViewModel(application: Application) : AndroidViewModel(application
         .map { state ->
             val q = state.directorySearch.trim().lowercase()
             SuggestedFeedsCatalog.directory.filter { item ->
-                val matchesCat = state.selectedCategoryFilter == null || item.categoryName == state.selectedCategoryFilter
+                val matchesBranch = state.selectedBranchFilter == null ||
+                    item.branchSlug.equals(BranchNameUtils.normalizeSlug(state.selectedBranchFilter), ignoreCase = true)
                 val matchesQuery = q.isBlank() ||
                     item.title.lowercase().contains(q) ||
                     item.description.lowercase().contains(q) ||
-                    item.categoryName.lowercase().contains(q) ||
+                    item.branchName.lowercase().contains(q) ||
+                    item.branchHandle.lowercase().contains(q) ||
                     item.feedUrl.lowercase().contains(q)
-                matchesCat && matchesQuery
+                matchesBranch && matchesQuery
             }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SuggestedFeedsCatalog.directory)
 
-    val categoryFilters: List<String> = SuggestedFeedsCatalog.defaultCategoryNames
+    val branchFilters: List<String> = SuggestedFeedsCatalog.defaultBranchNames
 
     fun onUrlInputChanged(value: String) {
         _uiState.value = _uiState.value.copy(urlOrQuery = value, discoveryError = null)
@@ -64,8 +67,15 @@ class DiscoverViewModel(application: Application) : AndroidViewModel(application
         _uiState.value = _uiState.value.copy(directorySearch = value)
     }
 
-    fun onCategoryFilterSelected(category: String?) {
-        _uiState.value = _uiState.value.copy(selectedCategoryFilter = category)
+    fun onBranchFilterSelected(branchFilter: String?) {
+        _uiState.value = _uiState.value.copy(selectedBranchFilter = branchFilter)
+    }
+
+    fun setTargetBranchFilterSlug(branchSlug: String?) {
+        val matched = branchSlug?.let { slug ->
+            branchFilters.firstOrNull { BranchNameUtils.normalizeSlug(it).equals(slug, ignoreCase = true) }
+        }
+        _uiState.value = _uiState.value.copy(selectedBranchFilter = matched)
     }
 
     fun discoverUrl() {
@@ -91,7 +101,8 @@ class DiscoverViewModel(application: Application) : AndroidViewModel(application
                     _uiState.value = _uiState.value.copy(
                         isDiscovering = false,
                         discoveredFeeds = feeds,
-                        activePreview = if (feeds.size == 1) feeds.first() else null
+                        activePreview = if (feeds.size == 1) feeds.first() else null,
+                        preferredBranchIdsForPreview = emptyList()
                     )
                 }
             }.onFailure { err ->
@@ -103,14 +114,15 @@ class DiscoverViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun previewSuggestedFeed(feed: SuggestedFeed) {
+    fun previewSuggestedFeed(feed: SuggestedFeed, suggestedBranchId: Long? = null) {
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(isDiscovering = true, discoveryError = null)
             repo.previewFeed(feed.feedUrl)
                 .onSuccess { preview ->
                     _uiState.value = _uiState.value.copy(
                         isDiscovering = false,
-                        activePreview = preview
+                        activePreview = preview,
+                        preferredBranchIdsForPreview = listOfNotNull(suggestedBranchId)
                     )
                 }
                 .onFailure { err ->
@@ -123,11 +135,17 @@ class DiscoverViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openPreview(preview: DiscoveredFeedPreview) {
-        _uiState.value = _uiState.value.copy(activePreview = preview)
+        _uiState.value = _uiState.value.copy(
+            activePreview = preview,
+            preferredBranchIdsForPreview = emptyList()
+        )
     }
 
     fun closePreview() {
-        _uiState.value = _uiState.value.copy(activePreview = null)
+        _uiState.value = _uiState.value.copy(
+            activePreview = null,
+            preferredBranchIdsForPreview = emptyList()
+        )
     }
 
     fun subscribe(
@@ -135,20 +153,27 @@ class DiscoverViewModel(application: Application) : AndroidViewModel(application
         title: String,
         siteUrl: String?,
         description: String?,
-        categoryIds: List<Long>
+        branchIds: List<Long>,
+        fallbackBranchName: String? = null
     ) {
         viewModelScope.launch {
             _uiState.value = _uiState.value.copy(subscribingUrl = feedUrl)
+            val resolvedBranchIds = if (branchIds.isNotEmpty()) {
+                branchIds
+            } else {
+                listOfNotNull(fallbackBranchName?.let { repo.ensureBranchForName(it) })
+            }
             repo.subscribeToFeed(
                 feedUrl = feedUrl,
                 title = title,
                 siteUrl = siteUrl,
                 description = description,
-                categoryIds = categoryIds
+                branchIds = resolvedBranchIds
             ).onSuccess {
                 _uiState.value = _uiState.value.copy(
                     subscribingUrl = null,
                     activePreview = null,
+                    preferredBranchIdsForPreview = emptyList(),
                     message = "Subscribed to $title"
                 )
             }.onFailure { err ->

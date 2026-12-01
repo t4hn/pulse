@@ -54,9 +54,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.example.model.FeedScope
 import com.example.model.LandingDestination
 import com.example.ui.navigation.PulseRoute
 import com.example.ui.screens.ArticleReaderScreen
+import com.example.ui.screens.BranchManagerScreen
 import com.example.ui.screens.DiscoverScreen
 import com.example.ui.screens.FeedScreen
 import com.example.ui.screens.HistoryScreen
@@ -93,7 +95,7 @@ fun PulseApp(
 ) {
     val context = LocalContext.current
     val preferences by pulseViewModel.preferences.collectAsStateWithLifecycle()
-    val categories by pulseViewModel.categories.collectAsStateWithLifecycle()
+    val branches by pulseViewModel.branches.collectAsStateWithLifecycle()
     val subscriptions by pulseViewModel.subscriptions.collectAsStateWithLifecycle()
     val customFeeds by pulseViewModel.customFeeds.collectAsStateWithLifecycle()
     val feedScope by pulseViewModel.feedScope.collectAsStateWithLifecycle()
@@ -203,7 +205,7 @@ fun PulseApp(
                     composable<PulseRoute.Feed> {
                         FeedScreen(
                             articles = feedArticles,
-                            categories = categories,
+                            branches = branches,
                             subscriptions = subscriptions,
                             customFeeds = customFeeds,
                             feedScope = feedScope,
@@ -226,6 +228,10 @@ fun PulseApp(
                             onToggleRead = pulseViewModel::setArticleRead,
                             onAutoMarkScrolledRead = pulseViewModel::markArticlesRead,
                             onLoadMore = pulseViewModel::loadMoreFeedArticles,
+                            onCreateBranch = pulseViewModel::createBranch,
+                            onOpenBranchManager = { branchId ->
+                                navController.navigate(PulseRoute.Branches(branchId))
+                            },
                             onCreateCustomFeed = pulseViewModel::createCustomFeed,
                             onDeleteCustomFeed = pulseViewModel::deleteCustomFeed,
                             onOpenSearch = { navController.navigate(PulseRoute.Search) },
@@ -248,17 +254,18 @@ fun PulseApp(
                         DiscoverScreen(
                             uiState = discoverState,
                             directory = discoverDirectory,
-                            categories = categories,
-                            categoryFilters = discoverViewModel.categoryFilters,
+                            branches = branches,
+                            branchFilters = discoverViewModel.branchFilters,
                             subscribedUrls = subscribedUrls,
                             onUrlInputChanged = discoverViewModel::onUrlInputChanged,
                             onDiscoverUrl = discoverViewModel::discoverUrl,
                             onDirectorySearchChanged = discoverViewModel::onDirectorySearchChanged,
-                            onCategoryFilterSelected = discoverViewModel::onCategoryFilterSelected,
+                            onBranchFilterSelected = discoverViewModel::onBranchFilterSelected,
                             onPreviewSuggested = discoverViewModel::previewSuggestedFeed,
                             onOpenDiscoveredPreview = discoverViewModel::openPreview,
                             onClosePreview = discoverViewModel::closePreview,
-                            onSubscribe = discoverViewModel::subscribe
+                            onSubscribe = discoverViewModel::subscribe,
+                            onCreateBranch = pulseViewModel::createBranch
                         )
                     }
 
@@ -301,7 +308,7 @@ fun PulseApp(
                     composable<PulseRoute.Settings> {
                         SettingsScreen(
                             preferences = preferences,
-                            categories = categories,
+                            branches = branches,
                             subscriptions = subscriptions,
                             customFeeds = customFeeds,
                             isSyncing = isSyncing,
@@ -316,11 +323,47 @@ fun PulseApp(
                             onSetThemeMode = pulseViewModel::setThemeMode,
                             onSetBackgroundRefreshHours = pulseViewModel::setBackgroundRefreshHours,
                             onSyncNow = { pulseViewModel.refreshAll(silent = false) },
-                            onCreateCategory = pulseViewModel::createCategory,
-                            onRenameCategory = pulseViewModel::renameCategory,
-                            onDeleteCategory = pulseViewModel::deleteCategory,
+                            onCreateBranch = pulseViewModel::createBranch,
+                            onRenameBranch = pulseViewModel::renameBranch,
+                            onDeleteBranch = pulseViewModel::deleteBranch,
                             onCreateCustomFeed = pulseViewModel::createCustomFeed,
                             onDeleteCustomFeed = pulseViewModel::deleteCustomFeed,
+                            onOpenSubscriptionDetail = { subId ->
+                                navController.navigate(PulseRoute.Subscription(subId))
+                            },
+                            onOpenBranchManager = { branchId ->
+                                navController.navigate(PulseRoute.Branches(branchId))
+                            }
+                        )
+                    }
+
+                    composable<PulseRoute.Branches> { backStackEntry ->
+                        val route = backStackEntry.toRoute<PulseRoute.Branches>()
+                        BranchManagerScreen(
+                            branches = branches,
+                            subscriptions = subscriptions,
+                            initialBranchId = route.initialBranchId,
+                            onBack = { navController.popBackStack() },
+                            onCreateBranch = pulseViewModel::createBranch,
+                            onRenameBranch = pulseViewModel::renameBranch,
+                            onDeleteBranch = pulseViewModel::deleteBranch,
+                            onAddSourceToBranch = pulseViewModel::addSourceToBranch,
+                            onRemoveSourceFromBranch = pulseViewModel::removeSourceFromBranch,
+                            onSetSubscriptionBranches = pulseViewModel::setSubscriptionBranches,
+                            onOpenBranchFeed = { branch ->
+                                pulseViewModel.setFeedScope(FeedScope.Branch(branch.id, branch.slug, branch.name))
+                                navController.popBackStack(PulseRoute.Feed, inclusive = false)
+                            },
+                            onOpenDiscoverForBranch = { branch ->
+                                discoverViewModel.setTargetBranchFilterSlug(branch?.slug)
+                                navController.navigate(PulseRoute.Discover) {
+                                    popUpTo(navController.graph.findStartDestination().id) {
+                                        saveState = true
+                                    }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            },
                             onOpenSubscriptionDetail = { subId ->
                                 navController.navigate(PulseRoute.Subscription(subId))
                             }
@@ -362,6 +405,10 @@ fun PulseApp(
                             onShareLink = { title, url -> shareArticleLink(context, title, url) },
                             onOpenSubscription = { subId ->
                                 navController.navigate(PulseRoute.Subscription(subId))
+                            },
+                            onOpenBranch = { handle ->
+                                pulseViewModel.openBranchByHandleOrId(handle)
+                                navController.popBackStack(PulseRoute.Feed, inclusive = false)
                             }
                         )
                     }
@@ -381,14 +428,15 @@ fun PulseApp(
                             subscription = subscription,
                             articles = subArticles,
                             totalArticleCount = subArticleTotalCount,
-                            allCategories = categories,
+                            allBranches = branches,
                             preferences = preferences,
                             onBack = { navController.popBackStack() },
                             onRefreshFeed = pulseViewModel::refreshSubscription,
                             onMarkAllRead = pulseViewModel::markSubscriptionRead,
                             onTogglePaused = pulseViewModel::setSubscriptionPaused,
                             onRename = pulseViewModel::renameSubscription,
-                            onAssignCategories = pulseViewModel::setSubscriptionCategories,
+                            onAssignBranches = pulseViewModel::setSubscriptionBranches,
+                            onCreateBranch = pulseViewModel::createBranch,
                             onDelete = pulseViewModel::deleteSubscription,
                             onArticleClick = { article ->
                                 pulseViewModel.onArticleOpened(article.id)

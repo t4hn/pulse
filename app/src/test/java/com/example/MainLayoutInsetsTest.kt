@@ -29,7 +29,7 @@ import androidx.compose.ui.unit.height
 import androidx.core.graphics.Insets
 import androidx.core.view.WindowInsetsCompat
 import com.example.model.ArticleItem
-import com.example.model.CategoryInfo
+import com.example.model.BranchInfo
 import com.example.model.DateRangeFilter
 import com.example.model.FeedScope
 import com.example.model.FeedSortOrder
@@ -64,8 +64,9 @@ class MainLayoutInsetsTest {
         id = id,
         subscriptionId = 1L,
         sourceName = "Ars Technica",
-        primaryCategoryName = "Technology",
-        categoryIds = listOf(1L),
+        primaryBranchHandle = "//technology",
+        branchHandles = listOf("//technology"),
+        branchIds = listOf(1L),
         title = "Edge-to-edge inset article $id",
         url = "https://example.org/$id",
         excerpt = "Summary for $id",
@@ -107,7 +108,7 @@ class MainLayoutInsetsTest {
             TopLevelNavItem(PulseRoute.Settings, "Settings", Icons.Filled.Settings, Icons.Outlined.Settings, "nav_settings")
         )
         val articles = (1..15).map { sampleArticle("art-$it") }
-        val categories = listOf(CategoryInfo(1L, "Tech", 0, true, 1, 5))
+        val branches = listOf(BranchInfo(1L, "technology", "Technology", 0, true, 1, 5))
         var activeRoute by mutableStateOf<PulseRoute>(PulseRoute.Feed)
 
         composeTestRule.setContent {
@@ -122,11 +123,11 @@ class MainLayoutInsetsTest {
                         when (activeRoute) {
                             PulseRoute.Feed -> FeedScreen(
                                 articles = articles,
-                                categories = categories,
+                                branches = branches,
                                 subscriptions = emptyList(),
                                 customFeeds = emptyList(),
                                 feedScope = FeedScope.All,
-                                sortOrder = FeedSortOrder.NEWEST_FIRST,
+                                sortOrder = FeedSortOrder.HOT,
                                 preferences = UserPreferences(),
                                 totalCount = articles.size,
                                 totalUnreadCount = articles.size,
@@ -152,17 +153,17 @@ class MainLayoutInsetsTest {
                             PulseRoute.Discover -> DiscoverScreen(
                                 uiState = DiscoverUiState(),
                                 directory = emptyList(),
-                                categories = categories,
-                                categoryFilters = listOf("All"),
+                                branches = branches,
+                                branchFilters = listOf("Technology"),
                                 subscribedUrls = emptySet(),
                                 onUrlInputChanged = {},
                                 onDiscoverUrl = {},
                                 onDirectorySearchChanged = {},
-                                onCategoryFilterSelected = {},
-                                onPreviewSuggested = {},
+                                onBranchFilterSelected = {},
+                                onPreviewSuggested = { _, _ -> },
                                 onOpenDiscoveredPreview = {},
                                 onClosePreview = {},
-                                onSubscribe = { _, _, _, _, _ -> }
+                                onSubscribe = { _, _, _, _, _, _ -> }
                             )
 
                             PulseRoute.Saved -> SavedScreen(
@@ -191,7 +192,7 @@ class MainLayoutInsetsTest {
 
                             PulseRoute.Settings -> SettingsScreen(
                                 preferences = UserPreferences(),
-                                categories = categories,
+                                branches = branches,
                                 subscriptions = emptyList(),
                                 customFeeds = emptyList(),
                                 isSyncing = false,
@@ -206,9 +207,9 @@ class MainLayoutInsetsTest {
                                 onSetThemeMode = {},
                                 onSetBackgroundRefreshHours = {},
                                 onSyncNow = {},
-                                onCreateCategory = {},
-                                onRenameCategory = { _, _ -> },
-                                onDeleteCategory = {},
+                                onCreateBranch = {},
+                                onRenameBranch = { _, _ -> },
+                                onDeleteBranch = {},
                                 onCreateCustomFeed = { _, _, _, _ -> },
                                 onDeleteCustomFeed = {},
                                 onOpenSubscriptionDetail = {}

@@ -4,20 +4,21 @@ import androidx.room.withTransaction
 import com.example.data.local.ArticleEntity
 import com.example.data.local.ArticleSubscriptionEntity
 import com.example.data.local.ArticleWithSources
-import com.example.data.local.CategoryEntity
+import com.example.data.local.BranchEntity
 import com.example.data.local.CustomFeedEntity
 import com.example.data.local.FeedQueryBuilder
 import com.example.data.local.PulseDao
 import com.example.data.local.PulseDatabase
 import com.example.data.local.SubscriptionEntity
-import com.example.data.local.SubscriptionWithCategories
+import com.example.data.local.SubscriptionWithBranches
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.network.FeedNetworkClient
 import com.example.data.network.FeedParser
 import com.example.data.network.FeedUrlValidator
 import com.example.model.ArticleItem
 import com.example.model.ArticleSourceInfo
-import com.example.model.CategoryInfo
+import com.example.model.BranchInfo
+import com.example.model.BranchNameUtils
 import com.example.model.CustomFeedInfo
 import com.example.model.DateRangeFilter
 import com.example.model.DiscoveredFeedPreview
@@ -31,19 +32,23 @@ import com.example.model.SuggestedFeedsCatalog
 import com.example.model.SyncSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PulseRepository(
     private val dao: PulseDao,
     private val networkClient: FeedNetworkClient,
@@ -64,43 +69,44 @@ class PulseRepository(
     }
 
     val subscriptionsFlow: Flow<List<SubscriptionInfo>> = combine(
-        dao.observeSubscriptionsWithCategories(),
+        dao.observeSubscriptionsWithBranches(),
         dao.observeUnreadCountsBySubscription()
     ) { subs, unreadCounts ->
         val unreadBySub = unreadCounts.associate { it.subscriptionId to it.unreadCount }
-        subs.map { swc ->
-            mapSubscription(swc, unreadBySub[swc.subscription.id] ?: 0)
+        subs.map { swb ->
+            mapSubscription(swb, unreadBySub[swb.subscription.id] ?: 0)
         }
     }
 
-    val categoriesFlow: Flow<List<CategoryInfo>> = combine(
-        dao.observeCategories(),
-        dao.observeSubscriptionsWithCategories(),
-        dao.observeUnreadCountsByCategory()
-    ) { categories, subs, unreadCounts ->
-        val unreadByCategory = unreadCounts.associate { it.categoryId to it.unreadCount }
-        categories.map { cat ->
-            val matchingSubs = subs.filter { swc -> swc.categories.any { it.id == cat.id } }
-            CategoryInfo(
-                id = cat.id,
-                name = cat.name,
-                sortOrder = cat.sortOrder,
-                isDefault = cat.isDefault,
+    val branchesFlow: Flow<List<BranchInfo>> = combine(
+        dao.observeBranches(),
+        dao.observeSubscriptionsWithBranches(),
+        dao.observeUnreadCountsByBranch()
+    ) { branches, subs, unreadCounts ->
+        val unreadByBranch = unreadCounts.associate { it.branchId to it.unreadCount }
+        branches.map { branch ->
+            val matchingSubs = subs.filter { swb -> swb.branches.any { it.id == branch.id } }
+            BranchInfo(
+                id = branch.id,
+                slug = branch.slug,
+                name = branch.name,
+                sortOrder = branch.sortOrder,
+                isDefault = branch.isDefault,
                 subscriptionCount = matchingSubs.size,
-                unreadCount = unreadByCategory[cat.id] ?: 0
+                unreadCount = unreadByBranch[branch.id] ?: 0
             )
         }
     }
 
     val customFeedsFlow: Flow<List<CustomFeedInfo>> = combine(
         dao.observeCustomFeeds(),
-        dao.observeCategories()
+        dao.observeBranches()
     ) { entities, _ ->
         entities.map { entity ->
             CustomFeedInfo(
                 id = entity.id,
                 name = entity.name,
-                categoryIds = entity.categoryIdsCsv.split(",").mapNotNull { it.trim().toLongOrNull() },
+                branchIds = entity.branchIdsCsv.split(",").mapNotNull { it.trim().toLongOrNull() },
                 subscriptionIds = entity.subscriptionIdsCsv.split(",").mapNotNull { it.trim().toLongOrNull() },
                 unreadOnly = entity.unreadOnly
             )
@@ -115,19 +121,65 @@ class PulseRepository(
         sortOrder: FeedSortOrder,
         limit: Int
     ): Flow<List<ArticleItem>> {
+        val preferredSubId = (scope as? FeedScope.Subscription)?.subscriptionId
+        val preferredBranchId = (scope as? FeedScope.Branch)?.branchId
+
+        if (sortOrder == FeedSortOrder.HOT) {
+            val branchIdsFlow: Flow<List<Long>> = if (scope is FeedScope.All) {
+                dao.observeBranches().map { list -> list.map { it.id } }
+            } else {
+                flowOf(emptyList())
+            }
+            return branchIdsFlow.flatMapLatest { activeBranchIds ->
+                val query = FeedQueryBuilder.buildHotCandidatePoolQuery(
+                    scope = scope,
+                    customFeed = customFeed,
+                    activeBranchIds = activeBranchIds,
+                    requestedLimit = limit
+                )
+                combine(
+                    dao.observeArticlesRaw(query),
+                    dao.observeSubscriptionsWithBranches()
+                ) { articles, subs ->
+                    val subMap = subs.associateBy { it.subscription.id }
+                    val mapped = articles.map { aws ->
+                        mapArticle(
+                            aws = aws,
+                            subMap = subMap,
+                            preferredSubscriptionId = preferredSubId,
+                            preferredBranchId = preferredBranchId
+                        )
+                    }
+                    HotFeedRanker.rankHot(
+                        candidates = mapped,
+                        limit = limit,
+                        diversifyByBranch = scope is FeedScope.All ||
+                            scope is FeedScope.UnreadOnly ||
+                            scope is FeedScope.CustomFeed
+                    )
+                }
+            }
+        }
+
         val query = FeedQueryBuilder.buildFeedArticlesQuery(
             scope = scope,
             customFeed = customFeed,
             sortOrder = sortOrder,
             limit = limit
         )
-        val preferredSubId = (scope as? FeedScope.Subscription)?.subscriptionId
         return combine(
             dao.observeArticlesRaw(query),
-            dao.observeSubscriptionsWithCategories()
+            dao.observeSubscriptionsWithBranches()
         ) { articles, subs ->
             val subMap = subs.associateBy { it.subscription.id }
-            articles.map { aws -> mapArticle(aws, subMap, preferredSubId) }
+            articles.map { aws ->
+                mapArticle(
+                    aws = aws,
+                    subMap = subMap,
+                    preferredSubscriptionId = preferredSubId,
+                    preferredBranchId = preferredBranchId
+                )
+            }
         }
     }
 
@@ -148,7 +200,7 @@ class PulseRepository(
         )
         return combine(
             dao.observeArticlesRaw(query),
-            dao.observeSubscriptionsWithCategories()
+            dao.observeSubscriptionsWithBranches()
         ) { articles, subs ->
             val subMap = subs.associateBy { it.subscription.id }
             articles.map { aws -> mapArticle(aws, subMap) }
@@ -160,7 +212,7 @@ class PulseRepository(
     fun observeHistoryArticles(limit: Int): Flow<List<ArticleItem>> {
         return combine(
             dao.observeHistoryArticles(limit),
-            dao.observeSubscriptionsWithCategories()
+            dao.observeSubscriptionsWithBranches()
         ) { articles, subs ->
             val subMap = subs.associateBy { it.subscription.id }
             articles.map { aws -> mapArticle(aws, subMap) }
@@ -186,7 +238,7 @@ class PulseRepository(
         )
         return combine(
             dao.observeArticlesRaw(query),
-            dao.observeSubscriptionsWithCategories()
+            dao.observeSubscriptionsWithBranches()
         ) { articles, subs ->
             val subMap = subs.associateBy { it.subscription.id }
             articles.map { aws -> mapArticle(aws, subMap) }
@@ -212,7 +264,7 @@ class PulseRepository(
     fun observeArticlesForSubscription(subscriptionId: Long, limit: Int): Flow<List<ArticleItem>> {
         return combine(
             dao.observeArticlesForSubscription(subscriptionId, limit),
-            dao.observeSubscriptionsWithCategories()
+            dao.observeSubscriptionsWithBranches()
         ) { articles, subs ->
             val subMap = subs.associateBy { it.subscription.id }
             articles.map { aws -> mapArticle(aws, subMap, preferredSubscriptionId = subscriptionId) }
@@ -224,7 +276,7 @@ class PulseRepository(
 
     fun observeArticle(articleId: String): Flow<ArticleItem?> = combine(
         dao.observeArticleWithSourcesById(articleId),
-        dao.observeSubscriptionsWithCategories()
+        dao.observeSubscriptionsWithBranches()
     ) { aws, subs ->
         if (aws == null) return@combine null
         val subMap = subs.associateBy { it.subscription.id }
@@ -232,30 +284,33 @@ class PulseRepository(
     }
 
     fun observeSubscription(subscriptionId: Long): Flow<SubscriptionInfo?> = combine(
-        dao.observeSubscriptionWithCategories(subscriptionId),
+        dao.observeSubscriptionWithBranches(subscriptionId),
         dao.observeUnreadCountsBySubscription()
-    ) { swc, unreadCounts ->
-        if (swc == null) return@combine null
+    ) { swb, unreadCounts ->
+        if (swb == null) return@combine null
         val unreadCount = unreadCounts.firstOrNull { it.subscriptionId == subscriptionId }?.unreadCount ?: 0
-        mapSubscription(swc, unreadCount)
+        mapSubscription(swb, unreadCount)
     }
 
-    private fun mapSubscription(swc: SubscriptionWithCategories, unreadCount: Int): SubscriptionInfo {
+    private fun mapSubscription(swb: SubscriptionWithBranches, unreadCount: Int): SubscriptionInfo {
         return SubscriptionInfo(
-            id = swc.subscription.id,
-            title = swc.subscription.title,
-            customTitle = swc.subscription.customTitle,
-            feedUrl = swc.subscription.feedUrl,
-            siteUrl = swc.subscription.siteUrl,
-            description = swc.subscription.description,
-            isPaused = swc.subscription.isPaused,
-            lastSyncedAt = swc.subscription.lastSyncedAt,
-            lastSuccessfulSyncAt = swc.subscription.lastSuccessfulSyncAt,
-            lastError = swc.subscription.lastError,
+            id = swb.subscription.id,
+            title = swb.subscription.title,
+            customTitle = swb.subscription.customTitle,
+            feedUrl = swb.subscription.feedUrl,
+            siteUrl = swb.subscription.siteUrl,
+            description = swb.subscription.description,
+            isPaused = swb.subscription.isPaused,
+            lastSyncedAt = swb.subscription.lastSyncedAt,
+            lastSuccessfulSyncAt = swb.subscription.lastSuccessfulSyncAt,
+            lastError = swb.subscription.lastError,
             unreadCount = unreadCount,
-            categories = swc.categories.sortedBy { it.sortOrder }.map {
-                CategoryInfo(
+            branches = swb.branches.sortedWith(
+                compareBy<BranchEntity> { it.sortOrder }.thenBy { it.slug }
+            ).map {
+                BranchInfo(
                     id = it.id,
+                    slug = it.slug,
                     name = it.name,
                     sortOrder = it.sortOrder,
                     isDefault = it.isDefault
@@ -266,28 +321,37 @@ class PulseRepository(
 
     private fun mapArticle(
         aws: ArticleWithSources,
-        subMap: Map<Long, SubscriptionWithCategories>,
-        preferredSubscriptionId: Long? = null
+        subMap: Map<Long, SubscriptionWithBranches>,
+        preferredSubscriptionId: Long? = null,
+        preferredBranchId: Long? = null
     ): ArticleItem {
         val article = aws.article
         val linkedSubs = aws.subscriptions.mapNotNull { sub ->
-            val swc = subMap[sub.id]
-            val sortedCats = swc?.categories?.sortedBy { it.sortOrder }.orEmpty()
+            val swb = subMap[sub.id]
+            val sortedBranches = swb?.branches?.sortedWith(
+                compareByDescending<BranchEntity> { it.id == preferredBranchId }
+                    .thenBy { it.sortOrder }
+                    .thenBy { it.slug }
+            ).orEmpty()
+            val handles = sortedBranches.map { "//${it.slug}" }
             val displayTitle = sub.customTitle?.takeIf { it.isNotBlank() } ?: sub.title
             ArticleSourceInfo(
                 subscriptionId = sub.id,
                 title = displayTitle,
-                categoryIds = sortedCats.map { it.id },
-                primaryCategoryName = sortedCats.firstOrNull()?.name
+                branchIds = sortedBranches.map { it.id },
+                branchHandles = handles,
+                primaryBranchHandle = handles.firstOrNull()
             )
         }.sortedWith(
             compareByDescending<ArticleSourceInfo> { it.subscriptionId == preferredSubscriptionId }
+                .thenByDescending { preferredBranchId != null && preferredBranchId in it.branchIds }
                 .thenByDescending { it.subscriptionId == article.subscriptionId }
                 .thenBy { it.title.lowercase() }
         )
 
         val primarySource = linkedSubs.firstOrNull()
-        val allCategoryIds = linkedSubs.flatMap { it.categoryIds }.distinct()
+        val allBranchIds = linkedSubs.flatMap { it.branchIds }.distinct()
+        val allBranchHandles = linkedSubs.flatMap { it.branchHandles }.distinct()
         val fallbackSub = article.subscriptionId?.let { subMap[it] }
         val fallbackName = fallbackSub?.let {
             it.subscription.customTitle?.takeIf { c -> c.isNotBlank() } ?: it.subscription.title
@@ -297,9 +361,10 @@ class PulseRepository(
             id = article.id,
             subscriptionId = primarySource?.subscriptionId ?: article.subscriptionId ?: 0L,
             sourceName = primarySource?.title ?: fallbackName,
-            primaryCategoryName = primarySource?.primaryCategoryName
-                ?: linkedSubs.firstNotNullOfOrNull { it.primaryCategoryName },
-            categoryIds = allCategoryIds,
+            primaryBranchHandle = primarySource?.primaryBranchHandle
+                ?: allBranchHandles.firstOrNull(),
+            branchHandles = allBranchHandles,
+            branchIds = allBranchIds,
             sources = linkedSubs,
             title = article.title,
             url = article.url,
@@ -322,14 +387,20 @@ class PulseRepository(
         val alreadySeeded = prefsRepo.isInitialSeedDone.first()
         if (alreadySeeded) return false
 
-        val categoryIdsByName = mutableMapOf<String, Long>()
-        SuggestedFeedsCatalog.defaultCategoryNames.forEachIndexed { index, name ->
-            val existing = dao.getCategoryByName(name)
-            val id = existing?.id ?: dao.insertCategory(
-                CategoryEntity(name = name, sortOrder = index, isDefault = true)
+        val branchIdsBySlug = mutableMapOf<String, Long>()
+        SuggestedFeedsCatalog.defaultBranchNames.forEachIndexed { index, name ->
+            val slug = BranchNameUtils.normalizeSlug(name)
+            val existing = dao.getBranchBySlug(slug) ?: dao.getBranchByName(name)
+            val id = existing?.id ?: dao.insertBranch(
+                BranchEntity(
+                    slug = slug,
+                    name = name,
+                    sortOrder = index,
+                    isDefault = true
+                )
             )
-            val resolvedId = if (id > 0) id else dao.getCategoryByName(name)?.id ?: 0L
-            if (resolvedId > 0) categoryIdsByName[name] = resolvedId
+            val resolvedId = if (id > 0) id else dao.getBranchBySlug(slug)?.id ?: 0L
+            if (resolvedId > 0) branchIdsBySlug[slug] = resolvedId
         }
 
         val existingSubs = dao.getSubscriptionsOnce()
@@ -343,9 +414,9 @@ class PulseRepository(
                         description = starter.description
                     )
                 )
-                val catId = categoryIdsByName[starter.categoryName]
-                if (catId != null) {
-                    dao.setCategoriesForSubscription(subId, listOf(catId))
+                val branchId = branchIdsBySlug[starter.branchSlug]
+                if (branchId != null) {
+                    dao.setBranchesForSubscription(subId, listOf(branchId))
                 }
             }
         }
@@ -377,7 +448,6 @@ class PulseRepository(
             }
         }
 
-        // Prune unbookmarked, reading-history-free articles older than 45 days
         val cutoff = System.currentTimeMillis() - 45L * 24 * 60 * 60 * 1000
         dao.pruneOldArticles(cutoff)
 
@@ -458,7 +528,6 @@ class PulseRepository(
 
             val existing = dao.getArticleByCanonicalKey(canonicalKey)
             if (existing != null) {
-                // Record association with this subscription without duplicating the article row
                 dao.insertArticleSubscriptionIgnore(
                     ArticleSubscriptionEntity(
                         articleId = existing.id,
@@ -551,7 +620,7 @@ class PulseRepository(
         title: String,
         siteUrl: String?,
         description: String?,
-        categoryIds: List<Long>
+        branchIds: List<Long>
     ): Result<Long> = withContext(Dispatchers.IO) {
         try {
             val parsedFeedUrl = FeedUrlValidator.parseAndNormalizeUserUrl(feedUrl)
@@ -564,8 +633,8 @@ class PulseRepository(
             val existing = dao.getSubscriptionByFeedUrl(validatedUrl)
                 ?: dao.getSubscriptionByFeedUrl(feedUrl.trim())
             if (existing != null) {
-                if (categoryIds.isNotEmpty()) {
-                    dao.setCategoriesForSubscription(existing.id, categoryIds)
+                if (branchIds.isNotEmpty()) {
+                    dao.addBranchesToSubscription(existing.id, branchIds)
                 }
                 return@withContext Result.success(existing.id)
             }
@@ -577,8 +646,8 @@ class PulseRepository(
                     description = description
                 )
             )
-            if (categoryIds.isNotEmpty()) {
-                dao.setCategoriesForSubscription(subId, categoryIds)
+            if (branchIds.isNotEmpty()) {
+                dao.setBranchesForSubscription(subId, branchIds)
             }
             val inserted = dao.getSubscriptionById(subId)
             if (inserted != null) {
@@ -600,8 +669,16 @@ class PulseRepository(
         dao.renameSubscription(subscriptionId, customTitle?.trim()?.takeIf { it.isNotBlank() })
     }
 
-    suspend fun setSubscriptionCategories(subscriptionId: Long, categoryIds: List<Long>) {
-        dao.setCategoriesForSubscription(subscriptionId, categoryIds)
+    suspend fun setSubscriptionBranches(subscriptionId: Long, branchIds: List<Long>) {
+        dao.setBranchesForSubscription(subscriptionId, branchIds)
+    }
+
+    suspend fun addSourceToBranch(subscriptionId: Long, branchId: Long) {
+        dao.addBranchesToSubscription(subscriptionId, listOf(branchId))
+    }
+
+    suspend fun removeSourceFromBranch(subscriptionId: Long, branchId: Long) {
+        dao.removeSubscriptionFromBranch(subscriptionId, branchId)
     }
 
     suspend fun deleteSubscription(subscriptionId: Long) {
@@ -612,34 +689,68 @@ class PulseRepository(
         }
     }
 
-    suspend fun createCategory(name: String): Result<Long> {
-        val trimmed = name.trim()
-        if (trimmed.isBlank()) return Result.failure(IllegalArgumentException("Category name cannot be empty"))
-        val existing = dao.getCategoryByName(trimmed)
-        if (existing != null) return Result.failure(IllegalArgumentException("Category already exists"))
-        val maxSort = dao.getCategoriesOnce().maxOfOrNull { it.sortOrder } ?: 0
-        val id = dao.insertCategory(CategoryEntity(name = trimmed, sortOrder = maxSort + 1, isDefault = false))
-        return Result.success(id)
-    }
-
-    suspend fun renameCategory(categoryId: Long, newName: String): Result<Unit> {
-        val trimmed = newName.trim()
-        if (trimmed.isBlank()) return Result.failure(IllegalArgumentException("Name cannot be empty"))
-        val existing = dao.getCategoryByName(trimmed)
-        if (existing != null && existing.id != categoryId) {
-            return Result.failure(IllegalArgumentException("Another category already has that name"))
+    suspend fun createBranch(rawName: String): Result<Long> {
+        val displayName = BranchNameUtils.cleanDisplayName(rawName)
+        val slug = BranchNameUtils.normalizeSlug(rawName)
+        if (displayName.isBlank() || slug.isBlank()) {
+            return Result.failure(IllegalArgumentException("Branch name must include letters or numbers"))
         }
-        dao.renameCategory(categoryId, trimmed)
-        return Result.success(Unit)
+        if (BranchNameUtils.isReservedSlug(slug)) {
+            return Result.failure(IllegalArgumentException("//all is reserved for the front page"))
+        }
+        if (dao.getBranchBySlug(slug) != null || dao.getBranchByName(displayName) != null) {
+            return Result.failure(IllegalArgumentException("Branch //$slug already exists"))
+        }
+        val maxSort = dao.getBranchesOnce().maxOfOrNull { it.sortOrder } ?: 0
+        val id = dao.insertBranch(
+            BranchEntity(
+                slug = slug,
+                name = displayName,
+                sortOrder = maxSort + 1,
+                isDefault = false
+            )
+        )
+        return if (id > 0) Result.success(id) else Result.failure(IllegalArgumentException("Branch already exists"))
     }
 
-    suspend fun deleteCategory(categoryId: Long) {
-        dao.deleteCategory(categoryId)
+    suspend fun ensureBranchForName(rawName: String): Long? {
+        val slug = BranchNameUtils.normalizeSlug(rawName)
+        if (slug.isBlank() || BranchNameUtils.isReservedSlug(slug)) return null
+        val existing = dao.getBranchBySlug(slug) ?: dao.getBranchByName(BranchNameUtils.cleanDisplayName(rawName))
+        if (existing != null) return existing.id
+        return createBranch(rawName).getOrNull()
+    }
+
+    suspend fun renameBranch(branchId: Long, rawNewName: String): Result<BranchEntity> {
+        val displayName = BranchNameUtils.cleanDisplayName(rawNewName)
+        val newSlug = BranchNameUtils.normalizeSlug(rawNewName)
+        if (displayName.isBlank() || newSlug.isBlank()) {
+            return Result.failure(IllegalArgumentException("Branch name must include letters or numbers"))
+        }
+        if (BranchNameUtils.isReservedSlug(newSlug)) {
+            return Result.failure(IllegalArgumentException("//all is reserved for the front page"))
+        }
+        val existingSlug = dao.getBranchBySlug(newSlug)
+        if (existingSlug != null && existingSlug.id != branchId) {
+            return Result.failure(IllegalArgumentException("Another branch already uses //$newSlug"))
+        }
+        val existingName = dao.getBranchByName(displayName)
+        if (existingName != null && existingName.id != branchId) {
+            return Result.failure(IllegalArgumentException("Another branch already has that name"))
+        }
+        dao.updateBranch(branchId, newSlug, displayName)
+        val updated = dao.getBranchById(branchId)
+            ?: return Result.failure(IllegalStateException("Branch not found"))
+        return Result.success(updated)
+    }
+
+    suspend fun deleteBranch(branchId: Long) {
+        dao.deleteBranch(branchId)
     }
 
     suspend fun createCustomFeed(
         name: String,
-        categoryIds: List<Long>,
+        branchIds: List<Long>,
         subscriptionIds: List<Long>,
         unreadOnly: Boolean
     ): Result<Long> {
@@ -648,7 +759,7 @@ class PulseRepository(
         val id = dao.insertCustomFeed(
             CustomFeedEntity(
                 name = trimmed,
-                categoryIdsCsv = categoryIds.joinToString(","),
+                branchIdsCsv = branchIds.joinToString(","),
                 subscriptionIdsCsv = subscriptionIds.joinToString(","),
                 unreadOnly = unreadOnly
             )

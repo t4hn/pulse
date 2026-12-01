@@ -50,7 +50,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.model.CategoryInfo
+import com.example.model.BranchInfo
+import com.example.model.BranchNameUtils
+import com.example.model.DiscoveredFeedPreview
 import com.example.model.SuggestedFeed
 import com.example.ui.components.FeedPreviewDialog
 import com.example.ui.viewmodel.DiscoverUiState
@@ -60,17 +62,25 @@ import com.example.ui.viewmodel.DiscoverUiState
 fun DiscoverScreen(
     uiState: DiscoverUiState,
     directory: List<SuggestedFeed>,
-    categories: List<CategoryInfo>,
-    categoryFilters: List<String>,
+    branches: List<BranchInfo>,
+    branchFilters: List<String>,
     subscribedUrls: Set<String>,
     onUrlInputChanged: (String) -> Unit,
     onDiscoverUrl: () -> Unit,
     onDirectorySearchChanged: (String) -> Unit,
-    onCategoryFilterSelected: (String?) -> Unit,
-    onPreviewSuggested: (SuggestedFeed) -> Unit,
-    onOpenDiscoveredPreview: (com.example.model.DiscoveredFeedPreview) -> Unit,
+    onBranchFilterSelected: (String?) -> Unit,
+    onPreviewSuggested: (SuggestedFeed, Long?) -> Unit,
+    onOpenDiscoveredPreview: (DiscoveredFeedPreview) -> Unit,
     onClosePreview: () -> Unit,
-    onSubscribe: (feedUrl: String, title: String, siteUrl: String?, description: String?, categoryIds: List<Long>) -> Unit,
+    onSubscribe: (
+        feedUrl: String,
+        title: String,
+        siteUrl: String?,
+        description: String?,
+        branchIds: List<Long>,
+        fallbackBranchName: String?
+    ) -> Unit,
+    onCreateBranch: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Scaffold(
@@ -208,7 +218,7 @@ fun DiscoverScreen(
                 }
             }
 
-            // Curated directory search & category chips
+            // Curated directory search & branch filter chips
             item {
                 Column(
                     modifier = Modifier
@@ -216,7 +226,7 @@ fun DiscoverScreen(
                         .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 8.dp)
                 ) {
                     Text(
-                        text = "SUGGESTED PUBLICATIONS & TOPICS",
+                        text = "SUGGESTED PUBLICATIONS & //BRANCHES",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -224,7 +234,7 @@ fun DiscoverScreen(
                     OutlinedTextField(
                         value = uiState.directorySearch,
                         onValueChange = onDirectorySearchChanged,
-                        placeholder = { Text("Search publications, topics, categories…") },
+                        placeholder = { Text("Search publications, topics, //branches…") },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                         singleLine = true,
                         modifier = Modifier
@@ -239,15 +249,18 @@ fun DiscoverScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         DirectoryFilterChip(
-                            label = "All",
-                            selected = uiState.selectedCategoryFilter == null,
-                            onClick = { onCategoryFilterSelected(null) }
+                            label = "//all",
+                            selected = uiState.selectedBranchFilter == null,
+                            onClick = { onBranchFilterSelected(null) }
                         )
-                        categoryFilters.forEach { catName ->
+                        branchFilters.forEach { branchName ->
+                            val chipHandle = BranchNameUtils.formatHandle(branchName)
                             DirectoryFilterChip(
-                                label = catName,
-                                selected = uiState.selectedCategoryFilter == catName,
-                                onClick = { onCategoryFilterSelected(catName) }
+                                label = chipHandle,
+                                selected = uiState.selectedBranchFilter?.let {
+                                    BranchNameUtils.normalizeSlug(it)
+                                } == BranchNameUtils.normalizeSlug(branchName),
+                                onClick = { onBranchFilterSelected(branchName) }
                             )
                         }
                     }
@@ -278,22 +291,23 @@ fun DiscoverScreen(
             } else {
                 items(directory, key = { it.feedUrl }) { feed ->
                     val isSubscribed = feed.feedUrl in subscribedUrls
-                    val matchedCategoryId = categories.firstOrNull {
-                        it.name.equals(feed.categoryName, ignoreCase = true)
+                    val matchedBranchId = branches.firstOrNull {
+                        it.slug.equals(feed.branchSlug, ignoreCase = true) ||
+                            it.name.equals(feed.branchName, ignoreCase = true)
                     }?.id
 
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(MaterialTheme.colorScheme.surface)
-                            .clickable { onPreviewSuggested(feed) }
+                            .clickable { onPreviewSuggested(feed, matchedBranchId) }
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                             .testTag("suggested_feed_${feed.title}"),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = feed.categoryName.uppercase(),
+                                text = feed.branchHandle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -314,7 +328,7 @@ fun DiscoverScreen(
                         Column(horizontalAlignment = Alignment.End) {
                             if (isSubscribed) {
                                 OutlinedButton(
-                                    onClick = { onPreviewSuggested(feed) },
+                                    onClick = { onPreviewSuggested(feed, matchedBranchId) },
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Icon(
@@ -333,7 +347,8 @@ fun DiscoverScreen(
                                             feed.title,
                                             feed.siteUrl,
                                             feed.description,
-                                            listOfNotNull(matchedCategoryId)
+                                            listOfNotNull(matchedBranchId),
+                                            feed.branchName
                                         )
                                     },
                                     enabled = uiState.subscribingUrl != feed.feedUrl,
@@ -352,7 +367,7 @@ fun DiscoverScreen(
                                 }
                             }
                             TextButton(
-                                onClick = { onPreviewSuggested(feed) },
+                                onClick = { onPreviewSuggested(feed, matchedBranchId) },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                             ) {
                                 Text("Preview", style = MaterialTheme.typography.labelSmall)
@@ -369,19 +384,22 @@ fun DiscoverScreen(
     if (activePreview != null) {
         FeedPreviewDialog(
             preview = activePreview,
-            categories = categories,
+            branches = branches,
+            preferredBranchIds = uiState.preferredBranchIdsForPreview,
             isAlreadySubscribed = activePreview.feedUrl in subscribedUrls,
             isSubscribing = uiState.subscribingUrl == activePreview.feedUrl,
             onDismiss = onClosePreview,
-            onSubscribe = { selectedCatIds ->
+            onSubscribe = { selectedBranchIds ->
                 onSubscribe(
                     activePreview.feedUrl,
                     activePreview.title,
                     activePreview.siteUrl,
                     activePreview.description,
-                    selectedCatIds
+                    selectedBranchIds,
+                    null
                 )
-            }
+            },
+            onCreateBranch = onCreateBranch
         )
     }
 }

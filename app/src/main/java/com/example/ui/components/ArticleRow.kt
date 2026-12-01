@@ -66,7 +66,8 @@ fun ArticleRow(
     onToggleBookmark: () -> Unit,
     onToggleRead: () -> Unit,
     modifier: Modifier = Modifier,
-    showSourcePrefix: Boolean = true
+    showSourcePrefix: Boolean = true,
+    showBranchAttribution: Boolean = true
 ) {
     val verticalPadding = when (preferences.feedDensity) {
         FeedDensity.COMPACT -> 6.dp
@@ -180,9 +181,9 @@ fun ArticleRow(
                     } else if (extraSourceCount > 0) {
                         append("Also in +$extraSourceCount")
                     }
-                    if (!article.primaryCategoryName.isNullOrBlank()) {
+                    if (showBranchAttribution && !article.primaryBranchHandle.isNullOrBlank()) {
                         if (isNotEmpty()) append(" · ")
-                        append(article.primaryCategoryName)
+                        append(article.primaryBranchHandle)
                     }
                     if (preferences.showTimestamps) {
                         if (isNotEmpty()) append(" · ")

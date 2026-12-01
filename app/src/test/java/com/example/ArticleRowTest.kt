@@ -70,8 +70,9 @@ class ArticleRowTest {
         id = id,
         subscriptionId = 1L,
         sourceName = "Ars Technica",
-        primaryCategoryName = "Technology",
-        categoryIds = listOf(1L),
+        primaryBranchHandle = "//technology",
+        branchHandles = listOf("//technology"),
+        branchIds = listOf(1L),
         title = title,
         url = "https://arstechnica.com/example-story",
         excerpt = excerpt,
@@ -223,7 +224,8 @@ class ArticleRowTest {
             var showFeed by mutableStateOf(true)
             composeTestRule.setContent {
                 val scope = rememberCoroutineScope()
-                val articleState by repo.observeArticle("persist-1").collectAsState(initial = null)
+                val articleState by repo.observeArticle("persist-1")
+                    .collectAsState(initial = null, context = kotlinx.coroutines.Dispatchers.Main)
                 PulseTheme {
                     if (showFeed) {
                         articleState?.let { item ->

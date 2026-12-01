@@ -35,11 +35,16 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.pulseDataStore.data.map { prefs ->
+        val sortOrder = when (val rawSort = prefs[Keys.DEFAULT_SORT]) {
+            null -> FeedSortOrder.HOT
+            "POPULAR", "HOT" -> FeedSortOrder.HOT
+            "NEWEST_FIRST", "NEW" -> FeedSortOrder.NEW
+            else -> runCatching { FeedSortOrder.valueOf(rawSort) }.getOrDefault(FeedSortOrder.HOT)
+        }
         UserPreferences(
             feedDensity = prefs[Keys.FEED_DENSITY]?.let { runCatching { FeedDensity.valueOf(it) }.getOrNull() }
                 ?: FeedDensity.COMPACT,
-            defaultSortOrder = prefs[Keys.DEFAULT_SORT]?.let { runCatching { FeedSortOrder.valueOf(it) }.getOrNull() }
-                ?: FeedSortOrder.NEWEST_FIRST,
+            defaultSortOrder = sortOrder,
             showThumbnails = prefs[Keys.SHOW_THUMBNAILS] ?: true,
             showDescriptions = prefs[Keys.SHOW_DESCRIPTIONS] ?: true,
             showTimestamps = prefs[Keys.SHOW_TIMESTAMPS] ?: true,

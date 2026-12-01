@@ -18,10 +18,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -49,11 +49,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.ArticleItem
-import com.example.model.CategoryInfo
+import com.example.model.BranchInfo
 import com.example.model.SubscriptionInfo
 import com.example.model.UserPreferences
 import com.example.ui.components.ArticleRow
-import com.example.ui.components.AssignCategoriesDialog
+import com.example.ui.components.AssignBranchesDialog
 import com.example.ui.components.TextInputDialog
 import com.example.ui.components.TimeFormatters
 
@@ -63,14 +63,15 @@ fun SubscriptionDetailScreen(
     subscription: SubscriptionInfo?,
     articles: List<ArticleItem>,
     totalArticleCount: Int = articles.size,
-    allCategories: List<CategoryInfo>,
+    allBranches: List<BranchInfo>,
     preferences: UserPreferences,
     onBack: () -> Unit,
     onRefreshFeed: (Long) -> Unit,
     onMarkAllRead: (Long) -> Unit,
     onTogglePaused: (Long, Boolean) -> Unit,
     onRename: (Long, String?) -> Unit,
-    onAssignCategories: (Long, List<Long>) -> Unit,
+    onAssignBranches: (Long, List<Long>) -> Unit,
+    onCreateBranch: (String) -> Unit = {},
     onDelete: (Long) -> Unit,
     onArticleClick: (ArticleItem) -> Unit,
     onToggleBookmark: (String) -> Unit,
@@ -79,7 +80,7 @@ fun SubscriptionDetailScreen(
     modifier: Modifier = Modifier
 ) {
     var showRenameDialog by remember { mutableStateOf(false) }
-    var showCategoriesDialog by remember { mutableStateOf(false) }
+    var showBranchesDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
@@ -170,13 +171,13 @@ fun SubscriptionDetailScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(8.dp))
-                        val catText = if (subscription.categories.isEmpty()) {
-                            "Uncategorized"
+                        val branchText = if (subscription.branches.isEmpty()) {
+                            "Unbranched"
                         } else {
-                            subscription.categories.joinToString(", ") { it.name }
+                            subscription.branches.joinToString(", ") { it.handle }
                         }
                         Text(
-                            text = "Categories: $catText · ${subscription.unreadCount} unread",
+                            text = "Branches: $branchText · ${subscription.unreadCount} unread",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -234,13 +235,15 @@ fun SubscriptionDetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             OutlinedButton(
-                                onClick = { showCategoriesDialog = true },
-                                modifier = Modifier.weight(1f),
+                                onClick = { showBranchesDialog = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("sub_detail_branches"),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                             ) {
-                                Icon(Icons.Filled.Category, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Filled.Hub, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Categories", style = MaterialTheme.typography.labelMedium)
+                                Text("Branches", style = MaterialTheme.typography.labelMedium)
                             }
                             OutlinedButton(
                                 onClick = { showDeleteConfirm = true },
@@ -292,31 +295,32 @@ fun SubscriptionDetailScreen(
         )
     }
 
-    if (subscription != null && showCategoriesDialog) {
-        AssignCategoriesDialog(
-            title = "Assign Categories",
-            categories = allCategories,
-            initialSelectedIds = subscription.categories.map { it.id },
-            onDismiss = { showCategoriesDialog = false },
+    if (subscription != null && showBranchesDialog) {
+        AssignBranchesDialog(
+            title = "Assign //branches",
+            branches = allBranches,
+            initialSelectedIds = subscription.branches.map { it.id },
+            onDismiss = { showBranchesDialog = false },
             onConfirm = { ids ->
-                onAssignCategories(subscription.id, ids)
-                showCategoriesDialog = false
-            }
+                onAssignBranches(subscription.id, ids)
+                showBranchesDialog = false
+            },
+            onCreateBranch = onCreateBranch
         )
     }
 
     if (subscription != null && showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("Remove ${subscription.displayTitle}?") },
-            text = { Text("This removes the subscription and unbookmarked articles not shared with other feeds.") },
+            title = { Text("Unsubscribe from ${subscription.displayTitle}?") },
+            text = { Text("This removes the source globally from all branches and deletes unbookmarked articles not shared with other feeds.") },
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false
                     onDelete(subscription.id)
                     onBack()
                 }) {
-                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                    Text("Unsubscribe", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {

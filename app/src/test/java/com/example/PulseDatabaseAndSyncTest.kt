@@ -7,7 +7,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.ArticleEntity
 import com.example.data.local.ArticleSubscriptionEntity
-import com.example.data.local.CategoryEntity
+import com.example.data.local.BranchEntity
 import com.example.data.local.FeedQueryBuilder
 import com.example.data.local.PulseDao
 import com.example.data.local.PulseDatabase
@@ -81,14 +81,14 @@ class PulseDatabaseAndSyncTest {
 
     @Test
     fun `exceeding 1500 articles preserves saved, history, search, unread counts, and pagination`() = runTest {
-        val catId = dao.insertCategory(CategoryEntity(name = "Archive", sortOrder = 0))
+        val branchId = dao.insertBranch(BranchEntity(slug = "archive", name = "Archive", sortOrder = 0))
         val subId = dao.insertSubscription(
             SubscriptionEntity(
                 title = "High Volume Feed",
                 feedUrl = "https://volume.example.org/rss.xml"
             )
         )
-        dao.setCategoriesForSubscription(subId, listOf(catId))
+        dao.setBranchesForSubscription(subId, listOf(branchId))
 
         val totalArticles = 1650
         val baseTime = 1_700_000_000_000L
@@ -159,7 +159,7 @@ class PulseDatabaseAndSyncTest {
             val pageQuery = FeedQueryBuilder.buildFeedArticlesQuery(
                 scope = FeedScope.All,
                 customFeed = null,
-                sortOrder = FeedSortOrder.NEWEST_FIRST,
+                sortOrder = FeedSortOrder.NEW,
                 limit = 250,
                 offset = offset
             )
@@ -208,7 +208,7 @@ class PulseDatabaseAndSyncTest {
         insertItem("undated-fetched-last", publishedAt = null, fetchedAt = 99_999L)
         insertItem("undated-fetched-earlier", publishedAt = null, fetchedAt = 50_000L)
 
-        val newestFirst = repo.observeFeedArticles(FeedScope.All, null, FeedSortOrder.NEWEST_FIRST, limit = 20).first()
+        val newestFirst = repo.observeFeedArticles(FeedScope.All, null, FeedSortOrder.NEW, limit = 20).first()
         assertEquals(
             listOf("dated-newer", "dated-older", "undated-fetched-last", "undated-fetched-earlier"),
             newestFirst.map { it.title }
@@ -226,20 +226,20 @@ class PulseDatabaseAndSyncTest {
 
     @Test
     fun `cross-source duplicates unify in feed, preserve all sources, share state, and survive partial unsubscribe`() = runTest {
-        val catWorld = dao.insertCategory(CategoryEntity(name = "World News", sortOrder = 0))
-        val catTech = dao.insertCategory(CategoryEntity(name = "Technology", sortOrder = 1))
-        val catGen = dao.insertCategory(CategoryEntity(name = "General", sortOrder = 2))
+        val branchWorld = dao.insertBranch(BranchEntity(slug = "worldnews", name = "World News", sortOrder = 0))
+        val branchTech = dao.insertBranch(BranchEntity(slug = "technology", name = "Technology", sortOrder = 1))
+        val branchGen = dao.insertBranch(BranchEntity(slug = "general", name = "General", sortOrder = 2))
 
         val subAbc = dao.insertSubscription(SubscriptionEntity(title = "ABC News", feedUrl = "https://abc.example.org/rss")).let { id ->
-            dao.setCategoriesForSubscription(id, listOf(catWorld))
+            dao.setBranchesForSubscription(id, listOf(branchWorld))
             dao.getSubscriptionById(id)!!
         }
         val subTech = dao.insertSubscription(SubscriptionEntity(title = "Tech RSS", feedUrl = "https://tech.example.org/rss")).let { id ->
-            dao.setCategoriesForSubscription(id, listOf(catTech))
+            dao.setBranchesForSubscription(id, listOf(branchTech))
             dao.getSubscriptionById(id)!!
         }
         val subGeneral = dao.insertSubscription(SubscriptionEntity(title = "General News", feedUrl = "https://gen.example.org/rss")).let { id ->
-            dao.setCategoriesForSubscription(id, listOf(catGen))
+            dao.setBranchesForSubscription(id, listOf(branchGen))
             dao.getSubscriptionById(id)!!
         }
 
@@ -316,28 +316,28 @@ class PulseDatabaseAndSyncTest {
         assertEquals(3, dao.getAssociationsForArticle(sharedKey).size)
 
         // Unified feed shows the shared article once, with all 3 sources attached
-        val unified = repo.observeFeedArticles(FeedScope.All, null, FeedSortOrder.NEWEST_FIRST, 60).first()
+        val unified = repo.observeFeedArticles(FeedScope.All, null, FeedSortOrder.NEW, 60).first()
         assertEquals(3, unified.size)
         val sharedUnified = unified.first { it.id == sharedKey }
         assertEquals(3, sharedUnified.sources.size)
         assertEquals(setOf("ABC News", "Tech RSS", "General News"), sharedUnified.sources.map { it.title }.toSet())
 
-        // Filtering by each subscription or category returns the shared article
+        // Filtering by each subscription or branch returns the shared article
         for (sub in listOf(subAbc, subTech, subGeneral)) {
-            val subFeed = repo.observeFeedArticles(FeedScope.Subscription(sub.id, sub.title), null, FeedSortOrder.NEWEST_FIRST, 60).first()
+            val subFeed = repo.observeFeedArticles(FeedScope.Subscription(sub.id, sub.title), null, FeedSortOrder.NEW, 60).first()
             assertTrue(subFeed.any { it.id == sharedKey })
             assertEquals(sub.title, subFeed.first { it.id == sharedKey }.sourceName)
         }
-        assertTrue(repo.observeFeedArticles(FeedScope.Category(catTech, "Technology"), null, FeedSortOrder.NEWEST_FIRST, 60).first().any { it.id == sharedKey })
-        assertTrue(repo.observeFeedArticles(FeedScope.Category(catGen, "General"), null, FeedSortOrder.NEWEST_FIRST, 60).first().any { it.id == sharedKey })
+        assertTrue(repo.observeFeedArticles(FeedScope.Branch(branchTech, "technology", "Technology"), null, FeedSortOrder.NEW, 60).first().any { it.id == sharedKey })
+        assertTrue(repo.observeFeedArticles(FeedScope.Branch(branchGen, "general", "General"), null, FeedSortOrder.NEW, 60).first().any { it.id == sharedKey })
 
         // Bookmark & read state belong to the canonical article
         repo.toggleBookmark(sharedKey)
         repo.toggleBookmark(savedAbcKey)
         repo.setArticleRead(sharedKey, true)
 
-        val techViewShared = repo.observeFeedArticles(FeedScope.Subscription(subTech.id, subTech.title), null, FeedSortOrder.NEWEST_FIRST, 60).first().first { it.id == sharedKey }
-        val genViewShared = repo.observeFeedArticles(FeedScope.Subscription(subGeneral.id, subGeneral.title), null, FeedSortOrder.NEWEST_FIRST, 60).first().first { it.id == sharedKey }
+        val techViewShared = repo.observeFeedArticles(FeedScope.Subscription(subTech.id, subTech.title), null, FeedSortOrder.NEW, 60).first().first { it.id == sharedKey }
+        val genViewShared = repo.observeFeedArticles(FeedScope.Subscription(subGeneral.id, subGeneral.title), null, FeedSortOrder.NEW, 60).first().first { it.id == sharedKey }
         assertTrue(techViewShared.isBookmarked && techViewShared.isRead)
         assertTrue(genViewShared.isBookmarked && genViewShared.isRead)
 
@@ -617,7 +617,7 @@ class PulseDatabaseAndSyncTest {
         v1Helper.close()
 
         val migratedDb = Room.databaseBuilder(context, PulseDatabase::class.java, dbFile.absolutePath)
-            .addMigrations(PulseDatabase.MIGRATION_1_2)
+            .addMigrations(PulseDatabase.MIGRATION_1_2, PulseDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 
@@ -631,7 +631,7 @@ class PulseDatabaseAndSyncTest {
             )
 
             assertEquals(3, migratedDao.getTotalArticleCountOnce())
-            assertEquals(2, migratedDao.getCategoriesOnce().size)
+            assertEquals(2, migratedDao.getBranchesOnce().size)
             assertEquals(2, migratedDao.getSubscriptionsOnce().size)
             assertEquals(1, migratedDao.observeCustomFeeds().first().size)
 

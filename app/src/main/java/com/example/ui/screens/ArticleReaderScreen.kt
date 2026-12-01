@@ -62,6 +62,7 @@ fun ArticleReaderScreen(
     onOpenOriginal: (String) -> Unit,
     onShareLink: (String, String) -> Unit,
     onOpenSubscription: (Long) -> Unit,
+    onOpenBranch: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Scaffold(
@@ -165,7 +166,7 @@ fun ArticleReaderScreen(
                         .padding(horizontal = 16.dp, vertical = 16.dp)
                         .testTag("reader_scroll_container")
                 ) {
-                    // Source & category strip
+                    // Source & //branch strip
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -181,11 +182,19 @@ fun ArticleReaderScreen(
                                 }
                                 .padding(vertical = 2.dp)
                         )
-                        if (!article.primaryCategoryName.isNullOrBlank()) {
+                        val handles = article.branchHandles.ifEmpty {
+                            listOfNotNull(article.primaryBranchHandle)
+                        }
+                        handles.forEach { handle ->
                             Text(
-                                text = "· ${article.primaryCategoryName}",
+                                text = handle,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f))
+                                    .clickable { onOpenBranch(handle) }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
                     }

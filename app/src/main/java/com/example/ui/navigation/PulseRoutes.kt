@@ -22,6 +22,9 @@ sealed interface PulseRoute {
     data object Search : PulseRoute
 
     @Serializable
+    data class Branches(val initialBranchId: Long? = null) : PulseRoute
+
+    @Serializable
     data class Article(val articleId: String) : PulseRoute
 
     @Serializable
